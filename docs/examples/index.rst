@@ -34,6 +34,13 @@ Complete, executed notebooks. Download one (button at the top of each page) and 
       Timing breakdown and scaling with the number of SNe on a realistic ZTF
       simulation.
 
+   .. grid-item-card:: :octicon:`shield-check;1.5em;sd-mr-1` Robust fit against outliers
+      :link: robust_loss
+      :link-type: doc
+
+      The ``loss=`` option (huber, cauchy, tukey...): outlier photometry points
+      down-weighted by IRLS instead of dragging the :math:`\chi^2` fit.
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -42,3 +49,4 @@ Complete, executed notebooks. Download one (button at the top of each page) and 
    dust
    timeseries
    speed
+   robust_loss

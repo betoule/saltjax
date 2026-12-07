@@ -41,6 +41,17 @@ steps, to check or reproduce a fit.
    fit.get_results_table
    fit.check_results
 
+Robust losses (``saltjax.robust``): the ``loss=`` option of the SALT fit, the
+IRLS weight ``w(z) = rho(z) / z^2`` of each standardized residual (see
+:doc:`/examples/robust_loss`).
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   robust.get_loss
+   robust.LOSSES
+
 The building blocks below live in their submodules (e.g.
 ``saltjax.tables.build_tables``). You do not need them to fit lightcurves, but
 they let you check or reproduce each step of the fit (see
