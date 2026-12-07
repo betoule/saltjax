@@ -108,7 +108,7 @@ No-cost check: `benchmarks/fit_linear.py` times `fit_batches` and is run
 against both source trees (`PYTHONPATH`): `loss="linear"` fits at the same
 speed as the pre-robust code (~1% machine noise, CPU, 100 SNe x 40 points).
 
-### Stage 2 - recovery statistics under light contamination (in progress)
+### Stage 2 - recovery statistics under light contamination (done)
 
 Simulation representative of SNLS: the z, `mwebv`, cadence, bands and `fluxerr`
 of real SNLS candidates are reused from the parquet files of the calib6 study
@@ -129,6 +129,18 @@ Recovery metrics, `linear` against each robust loss:
   weight.
 
 One summary figure per contamination level, and a short conclusion.
+
+Outcome (in `docs/examples/robust_loss.ipynb`, second part): 200 SNLS
+candidates, cadence thinned to <= 30 points and mapped to the shared
+megacam6 g/r/i bands (points whose band falls outside the SALT3 spectral
+range at their redshift are dropped, as `fit_lc` does; g is thus unavailable
+above z ~ 0.51), 4528 points, 3 contamination seeds (147 s of fits, CPU). The
+median |pull| (pooled, well-behaved fits: 0.62-0.66 for all losses at 0
+outliers) rises to 1.3-1.5 (1 outlier) and 1.7-2.1 (2 outliers) for the
+chi2 fit, while tukey stays at 0.5-0.7 and huber/cauchy at 0.7-1.3; the
+robust fits are closer to truth than the chi2 fit for 0.90-0.95 of the
+supernovae; the final tukey weights flag 0.92-0.95 of the injected outliers
+(huber: 0.69-0.75, its weight never reaching 0).
 
 ## 6. Verification
 
