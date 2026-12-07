@@ -139,8 +139,19 @@ median |pull| (pooled, well-behaved fits: 0.62-0.66 for all losses at 0
 outliers) rises to 1.3-1.5 (1 outlier) and 1.7-2.1 (2 outliers) for the
 chi2 fit, while tukey stays at 0.5-0.7 and huber/cauchy at 0.7-1.3; the
 robust fits are closer to truth than the chi2 fit for 0.90-0.95 of the
-supernovae; the final tukey weights flag 0.92-0.95 of the injected outliers
-(huber: 0.69-0.75, its weight never reaching 0).
+supernovae; the final tukey weights flag 0.91-0.94 of the injected outliers
+(huber: 0.56-0.66, its weight never reaching 0).
+
+### Stage 2 follow-up - the `residual_weights` API (done)
+
+The detection above recomputed the weights by hand with sncosmo; this is now
+the public `saltjax.residual_weights(data, results, targets, ...)`: the
+standardised residual and IRLS weight of every point at the fitted
+parameters, with the same sigma as the fit (`modelcov` model variance
+included), NaN for the points the fit did not use. The notebook detection
+cell uses it (weights are then exactly those of the last fit iteration, hence
+the slightly different huber/tukey numbers above); the README quick start
+shows the two-line robust usage.
 
 ## 6. Verification
 

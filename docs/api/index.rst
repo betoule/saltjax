@@ -33,6 +33,7 @@ steps, to check or reproduce a fit.
    :nosignatures:
 
    fit.fit_salt
+   fit.residual_weights
    fit.select_fittable
    fit.get_initial_theta
    fit.get_bucket_length

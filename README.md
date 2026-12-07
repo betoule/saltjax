@@ -87,6 +87,18 @@ results = saltjax.fit_lc(data, targets, source="nugent-sn2p", **dust)
 
 Options specific to a source family (e.g. `modelcov` for SALT) raise an error with the other family.
 
+With outliers or bad photometry, fit with a robust loss and get back the weight of each point:
+
+```python
+results = saltjax.fit_lc(data, targets, source="salt3", loss="tukey")
+
+# standardised residual and IRLS weight of every point, at the fitted parameters
+z, w = saltjax.residual_weights(data, results, targets, source="salt3")
+outliers = w < 0.5     # tukey: w < 0.5 beyond ~2 sigma, w = 0 beyond 4.7
+```
+
+See the [robust loss](docs/examples/robust_loss.ipynb) notebook for the losses and a simulation study.
+
 Check a time-series fit by eye (give the same effects as the fit, if any):
 
 ```python

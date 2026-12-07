@@ -148,3 +148,69 @@ def test_fit_lc_passes_loss_and_validates(simulation):
         saltjax.fit_lc(data, targets, source="salt2", loss="nope")
     with pytest.raises(TypeError, match="loss"):       # loss is a SALT-only option
         saltjax.fit_lc(data, targets, source="hsiao", loss="huber")
+
+
+# ================== #
+#
+#   residual_weights
+#
+# ================== #
+def test_residual_weights_flag_outliers(simulation, contaminated):
+    """At the tukey fit parameters, the injected outliers must have small weights."""
+    data, targets = simulation
+    cont, outliers = add_outliers(data, frac=0.06, amp=(8., 15.), seed=1234)
+    np.testing.assert_array_equal(cont.to_numpy(), contaminated[0].to_numpy())
+
+    results = saltjax.fit.fit_salt(cont, targets, loss="tukey")
+    z, w = saltjax.residual_weights(cont, results, targets, loss="tukey")
+    assert w.index.equals(cont.loc[results.index].index)
+    used = w.notna()
+    assert used.mean() > 0.7 and z.isna().equals(w.isna())   # the sim spans phases -20..50 d
+
+    flagged = (w < 0.5).to_numpy()
+    used_rows = used.to_numpy()
+    injected = w.index.isin(outliers) & used_rows
+    assert flagged[injected].mean() > 0.9              # the outliers are flagged
+    assert flagged[used_rows & ~injected].mean() < 0.15  # few clean points flagged (~3% at |z|>2.1)
+    assert z[used].abs().max() < 60.
+
+
+def test_residual_weights_linear_is_one(simulation):
+    data, targets = simulation
+    results = saltjax.fit.fit_salt(data, targets)
+    z, w = saltjax.residual_weights(data, results, targets, loss="linear")
+    np.testing.assert_array_equal(w.to_numpy()[w.notna()], 1.)
+    assert z.isna().equals(w.isna())
+
+
+def test_residual_weights_modelcov(simulation):
+    """modelcov inflates the sigma: |z| <= |z| of fluxerr-only residuals."""
+    data, targets = simulation
+    results = saltjax.fit.fit_salt(data, targets)
+    z_cov, _ = saltjax.residual_weights(data, results, targets, modelcov=True)
+    z_err, _ = saltjax.residual_weights(data, results, targets, modelcov=False)
+    assert (z_cov.notna() == z_err.notna()).all()
+    both = z_cov.notna()
+    assert (z_cov.abs()[both] <= z_err.abs()[both] + 1e-8).all()
+    assert (z_cov.abs()[both] < z_err.abs()[both]).mean() > 0.5   # rvar matters
+
+
+def test_residual_weights_phase_range(simulation):
+    data, targets = simulation
+    results = saltjax.fit.fit_salt(data, targets, phase_range=[0., 10.])
+    z, w = saltjax.residual_weights(data, results, targets, phase_range=[0., 10.])
+    wide, _ = saltjax.residual_weights(data, results, targets)   # default [-10, 40]
+    assert w.notna().sum() < wide.notna().sum()
+    assert (wide.notna() & w.isna()).mean() > 0.3
+    used_rows = w.notna().to_numpy()
+    np.testing.assert_allclose(wide.to_numpy()[used_rows], z.to_numpy()[used_rows],
+                               rtol=1e-6, atol=1e-8)   # batch padding => ulp differences
+
+
+def test_residual_weights_validates(simulation):
+    data, targets = simulation
+    results = saltjax.fit.fit_salt(data, targets)
+    with pytest.raises(ValueError, match="loss must be"):
+        saltjax.residual_weights(data, results, targets, loss="nope")
+    with pytest.raises(NotImplementedError):
+        saltjax.residual_weights(data, results, targets, source="hsiao")

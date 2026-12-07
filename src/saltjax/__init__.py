@@ -21,6 +21,7 @@ __version__ = "0.4.0"
 
 # Top-level API: what users are expected to call
 from .sources import fit_lc # noqa: F401, E402
+from .fit import residual_weights # noqa: F401, E402
 
 # Submodules, e.g. saltjax.tables.build_tables
 from . import kernel, tables, effects, data, model, fitter, robust, timeseries, sources # noqa: F401, E402

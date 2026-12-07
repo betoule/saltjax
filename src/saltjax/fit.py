@@ -15,12 +15,15 @@ import jax
 import jax.numpy as jnp
 
 from .tables import get_salt_source, get_tables
-from .data import LC_KEYS, FIT_KEYS, pack_lightcurves
-from .model import phase_grids
+from .data import (LC_KEYS, FIT_KEYS, pack_lightcurves, get_time_key, check_magsys,
+                   get_target_position, select_covered_points, select_phase_range,
+                   get_lightcurve_arrays, get_redshift_tables, band_integrals)
+from .effects import get_effects
+from .model import phase_grids, bandflux, rvar_and_cdisp
 from .fitter import fit_batch, initial_batch, compile_all, get_compiled, enable_x64
 from .robust import get_loss
 
-__all__ = ["fit_salt",
+__all__ = ["fit_salt", "residual_weights",
            # steps of fit_salt
            "select_fittable", "get_initial_theta", "get_bucket_length", "get_batches",
            "fit_batches", "get_results_table", "check_results"]
@@ -256,6 +259,156 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
     results = get_results_table(out, packed, indexes, index_name=targets.index.name)
     check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit)
     return results
+
+
+def residual_weights(data, results, targets, source="salt2", version=None, modeldir=None,
+                     modelcov=True, phase_range=[-10, 40],
+                     effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv",
+                     mw_r_v=3.1, c_max=1.5, dz=2.5e-4, loss="tukey", f_scale=1.0, time_key=None):
+    """Standardised residuals and IRLS weights of each point at the fitted parameters.
+
+    Companion of :func:`fit_salt` / :func:`saltjax.fit_lc` with a robust `loss`:
+    it re-evaluates the SALT model at the fitted (t0, x0, x1, c) and returns,
+    for every point of the fitted targets, the standardised residual
+
+    .. math::  z = (flux - model) / \\\\sqrt{fluxerr^2 + model^2 \\\\cdot rvar}
+
+    (`rvar`: the model relative variance when `modelcov`, as in the fit) and
+    the weight ``w = rho(z) / z^2`` of `loss` (see :mod:`saltjax.robust`) — the
+    weights the last iteration of the fit used, which flag the outlier / bad
+    photometry points. Points the fit did not use (band out of the model range,
+    outside `phase_range`) get NaN.
+
+    Give the same source and data options (`modelcov`, `phase_range`, effects,
+    `c_max`, `dz`, `time_key`) as the fit.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Lightcurves, as in :func:`fit_salt`.
+
+    results : pandas.DataFrame
+        Output of :func:`fit_salt` / :func:`saltjax.fit_lc` (the fitted targets).
+
+    targets : pandas.DataFrame
+        Targets, as in :func:`fit_salt` (redshift, `t0` if `phase_range`, and
+        the parameters of the effects).
+
+    source : str or sncosmo.Source, optional
+        The source of the fit (SALT2 / SALT3 only). The default is 'salt2'.
+
+    version : str or None, optional
+        Version of the source, if given by name. The default is None.
+
+    modeldir : str or None, optional
+        Directory of the source files, as in :func:`fit_salt`. The default is None.
+
+    modelcov : bool, optional
+        Include the model variance in the standardisation, as in the fit.
+        The default is True.
+
+    phase_range : list or None, optional
+        Rest-frame phase range of the fit. The default is [-10, 40].
+
+    effects, effect_names, effect_frames, mwebv_key, mw_r_v : optional
+        The effects of the fit (see :func:`fit_salt`).
+
+    c_max : float, optional
+        Largest absolute colour of the tables, as in the fit. The default is 1.5.
+
+    dz : float, optional
+        Redshift step of the tables, as in the fit. The default is 2.5e-4.
+
+    loss : str, optional
+        Robust loss whose weight to return. The default is 'tukey'.
+
+    f_scale : float, optional
+        Tuning scale of `loss`, in units of sigma. The default is 1.0.
+
+    time_key : str or None, optional
+        Time column of the lightcurves. The default is None.
+
+    Returns
+    -------
+    z, weight : pandas.Series
+        The standardised residual and the loss weight of every point of the
+        fitted targets (index as `data`; NaN for the points the fit did not
+        use). A small weight flags an outlier: at `f_scale` = 1, `tukey` sets
+        w = 0 beyond 4.685 sigma and gives w < 0.5 beyond ~2.1 sigma, while
+        `huber` and `cauchy` only decrease w (no hard cut).
+
+    Raises
+    ------
+    NotImplementedError
+        If the source is not a SALT2 or SALT3 source.
+
+    ValueError
+        If `loss` is not a known loss.
+
+    See Also
+    --------
+    fit_salt, saltjax.robust.get_loss : the fit, and the weight profiles.
+
+    Examples
+    --------
+    >>> results = saltjax.fit_lc(data, targets, source="salt3", loss="tukey")  # doctest: +SKIP
+    >>> z, w = saltjax.residual_weights(data, results, targets, source="salt3")  # doctest: +SKIP
+    >>> outliers = w < 0.5   # doctest: +SKIP
+    """
+    weight = get_loss(loss)
+    indexes = list(results.index)
+
+    src = get_salt_source(source, version)
+    truth = targets.loc[indexes]
+    bands = sorted(data.loc[indexes]["band"].unique())
+    tables = get_tables(bands, src, truth["z"].min(), truth["z"].max(), c_max=c_max, dz=dz,
+                        modeldir=modeldir)
+    grid = phase_grids(tables)
+
+    with enable_x64(True):
+        # the points used by the fit: same selection as pack_lightcurves, tracking the rows
+        z_ = truth["z"].to_numpy(float)
+        eff = get_effects(truth, effects, effect_names, effect_frames,
+                          mwebv_key=mwebv_key, mw_r_v=mw_r_v)
+        points = data.loc[indexes]
+        time_key_ = get_time_key(points, time_key)
+        check_magsys(points)
+        index = points.index
+        position = get_target_position(points, indexes)
+        points, position = select_covered_points(points, position, tables, z_, eff)
+        if phase_range is not None:
+            points, position = select_phase_range(points, position, truth["t0"].to_numpy(float),
+                                                  z_, phase_range, time_key)
+
+        packed = get_lightcurve_arrays(points, position, len(indexes), tables["bands"],
+                                       time_key=time_key_, pad_to=16)
+        K, Ke, CLb = band_integrals(tables, z_, eff)
+        packed = packed | get_redshift_tables(tables, z_) | dict(K=K, Ke=Ke, CLb=CLb, z=z_)
+
+        theta = jnp.asarray(results.loc[indexes, PARAMS].to_numpy(float))
+
+        def one(theta_, packed_):
+            flux = bandflux(theta_, packed_, grid) * packed_["mask"]
+            if modelcov:
+                rvar, _ = rvar_and_cdisp(theta_, packed_, grid)
+                sigma = jnp.sqrt(packed_["err"] ** 2 + flux ** 2 * rvar)
+            else:
+                sigma = packed_["err"]
+            z_of_point = (packed_["flux"] * packed_["mask"] - flux) / sigma
+            return z_of_point, weight(z_of_point, f_scale)
+
+        z_grid, w_grid = jnp.asarray(jax.vmap(one)(theta, {key_: packed[key_] for key_ in FIT_KEYS}))
+
+        # (target, slot) values back to the row order of the points (position is sorted by target)
+        starts = np.r_[0, np.cumsum(np.bincount(position, minlength=len(indexes)))][:-1]
+        slot = np.arange(len(position)) - starts[position]
+        out_z, out_w = np.full(len(index), np.nan), np.full(len(index), np.nan)
+        keep = index.isin(points.index)
+        out_z[keep] = np.asarray(z_grid)[position, slot]
+        out_w[keep] = np.asarray(w_grid)[position, slot]
+
+    return (pandas.Series(out_z, index=index, name="residual_z"),
+            pandas.Series(out_w, index=index, name="weight"))
 
 
 # ================== #
