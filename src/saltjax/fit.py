@@ -18,6 +18,7 @@ from .tables import get_salt_source, get_tables
 from .data import LC_KEYS, FIT_KEYS, pack_lightcurves
 from .model import phase_grids
 from .fitter import fit_batch, initial_batch, compile_all, get_compiled, enable_x64
+from .robust import get_loss
 
 __all__ = ["fit_salt",
            # steps of fit_salt
@@ -41,6 +42,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
              guess="data", source="salt2", version=None, modeldir=None,
              effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
              c_max=1.5, dz=2.5e-4, batch_points=2048, minsnr=5., nrefit=10,
+             loss="linear", f_scale=1.0,
              time_key=None, progress_bar=False, verbose=False):
     """Fit a SALT model on many lightcurves at once, reproducing ``sncosmo.fit_lc``.
 
@@ -156,6 +158,18 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
     nrefit : int, optional
         Maximum number of refits with model covariance. The default is 10.
 
+    loss : str, optional
+        Robust loss: 'linear' (the default) fits the chi2, as ``sncosmo.fit_lc``;
+        'huber', 'soft_l1', 'cauchy' or 'tukey' down-weight the points whose
+        standardised residual exceeds the tuning scale (see
+        :mod:`saltjax.robust`). Useful with outliers / bad photometry points.
+        The reported parameter errors remain ``2 x inv(Hessian)`` of the
+        (weighted) objective: approximate with a robust loss.
+
+    f_scale : float, optional
+        Tuning scale of `loss`, in units of the point standard deviation
+        (sigma). The default is 1.0 (standard tuning of each loss).
+
     time_key : str or None, optional
         Time column of the lightcurves (None: 'time', 'mjd' or 'jd').
         The default is None.
@@ -206,6 +220,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
     """
     if guess not in ("data", "truth"):
         raise ValueError(f"guess must be 'data' or 'truth', not {guess!r}")
+    get_loss(loss)    # raise ValueError now, before the tabulation and the compilation
 
     if indexes is None:
         indexes = data.index.get_level_values(0).unique()
@@ -233,7 +248,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         theta_in, scan = get_initial_theta(packed, truth, guess=guess)
         batches = get_batches(packed, theta_in, fittable, batch_points=batch_points)
         out = fit_batches(batches, grid, nbands, scan=scan, modelcov=modelcov, nrefit=nrefit,
-                          progress_bar=progress_bar, verbose=verbose)
+                          progress_bar=progress_bar, verbose=verbose, loss=loss, f_scale=f_scale)
 
     if not out:
         return pandas.DataFrame(columns=PARAMS)
@@ -407,7 +422,8 @@ def get_batches(packed, theta_in, fittable, batch_points=2048):
     return batches
 
 
-def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_bar=False, verbose=False):
+def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_bar=False, verbose=False,
+                loss="linear", f_scale=1.0):
     """Compile (in parallel, once per shape) and run the fit of each batch.
 
     Parameters
@@ -436,15 +452,20 @@ def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_
     verbose : bool, optional
         Print progress information. The default is False.
 
+    loss, f_scale : optional
+        Robust loss and its tuning scale (see :func:`saltjax.fitter.levenberg_marquardt`).
+
     Returns
     -------
     dict
         Concatenated outputs of :func:`saltjax.fitter.fit_batch` (theta, cov,
-        chi2, ndof, converged, nrefit) and 'pos', the row of each fitted
-        target in the packed arrays. Empty if there is no batch.
+        chi2, ndof, converged, nrefit, and robust_loss with a robust loss) and
+        'pos', the row of each fitted target in the packed arrays. Empty if
+        there is no batch.
     """
     init_static = dict(grid=grid, **scan)
-    fit_static = dict(grid=grid, nbands=nbands, modelcov=modelcov, nrefit=nrefit)
+    fit_static = dict(grid=grid, nbands=nbands, modelcov=modelcov, nrefit=nrefit,
+                      loss=loss, f_scale=f_scale)
 
     pbar = None
     if progress_bar:
@@ -520,6 +541,8 @@ def get_results_table(out, packed, indexes, index_name=None):
 
     for key_ in ("chi2", "ndof", "converged", "nrefit"):
         results[key_] = out[key_]
+    if "robust_loss" in out:
+        results["robust_loss"] = out["robust_loss"]
     results["valid"] = valid
 
     results = results.iloc[np.argsort(pos)]      # back to the order of indexes

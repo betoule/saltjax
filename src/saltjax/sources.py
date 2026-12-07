@@ -104,7 +104,8 @@ def fit_lc(data, targets, source="salt2", version=None, **kwargs):
         Options of the fitter of the source family. Common to both: `indexes`,
         `phase_range`, `guess`, `effects`, `effect_names`, `effect_frames`,
         `mwebv_key`, `mw_r_v`, `batch_points`, `minsnr`, `time_key`,
-        `progress_bar`. SALT only: e.g. `modelcov`, `c_max`, `nrefit`.
+        `progress_bar`. SALT only: e.g. `modelcov`, `c_max`, `nrefit`, `loss`,
+        `f_scale`.
         Time series only: `t0_offsets`, `niter`. See :func:`saltjax.fit.fit_salt`
         and :func:`saltjax.timeseries.fit_timeseries` (also for the defaults,
         e.g. `phase_range`).

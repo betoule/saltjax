@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 
 from .model import bandflux, rvar_and_cdisp
+from .robust import get_loss
 
 __all__ = ["fit_batch", "initial_batch", "compile_all", "get_compiled", "enable_x64",
            # one target
@@ -111,8 +112,9 @@ def get_cinv_operator(packed, theta=None, grid=None, nbands=None):
     return apply
 
 
-def levenberg_marquardt(q0, scale, packed, grid, cinv, niter):
-    """Minimise r^T C^-1 r, with r = flux - model, by Levenberg-Marquardt.
+def levenberg_marquardt(q0, scale, packed, grid, cinv, niter, loss="linear", f_scale=1.0,
+                        sigma=None):
+    """Minimise r^T C^-1 r (or its robust counterpart), with r = flux - model, by Levenberg-Marquardt.
 
     The parameters are rescaled (``theta = q * scale``) so that they are all
     of order 1 (x0 is ~1e-5).
@@ -137,43 +139,75 @@ def levenberg_marquardt(q0, scale, packed, grid, cinv, niter):
     niter : int
         Number of iterations (fixed, for the JIT).
 
+    loss : str, optional
+        Robust loss (see :data:`saltjax.robust.LOSSES`). 'linear' (the default)
+        minimises the chi2 r^T C^-1 r; the other losses minimise the
+        IRLS-weighted objective rw^T C^-1 rw, with rw = sqrt(w) r and w the
+        weight of the standardised residual (see :mod:`saltjax.robust`). The
+        weights are recomputed at each iteration, under ``stop_gradient``.
+
+    f_scale : float, optional
+        Tuning scale of `loss`, in units of `sigma`. The default is 1.0.
+
+    sigma : jax.Array or None, optional
+        Standard deviation of each point used to standardise the residual,
+        shape (npoints,). Required if `loss` is not 'linear'. The default is None.
+
     Returns
     -------
     q : jax.Array
         Best-fit rescaled parameters.
 
-    chi2 : jax.Array
-        Chi2 at `q`.
+    obj : jax.Array
+        Objective (chi2 for `loss='linear'`) at `q`.
 
     cov_q : jax.Array
-        Covariance of `q`: 2 x the inverse Hessian of the chi2 (as Minuit HESSE).
+        Covariance of `q`: 2 x the inverse Hessian of the objective (as Minuit HESSE).
+        For a robust loss this is only approximate (it ignores the residual
+        dependence of the weights).
     """
+    if loss != "linear" and sigma is None:
+        raise ValueError("sigma is required when loss is not 'linear'")
+
     def model(q):
         return bandflux(q * scale, packed, grid) * packed["mask"]
 
-    def chi2(q):
-        residual = (packed["flux"] * packed["mask"] - model(q))
-        return residual @ cinv(residual)
+    def residual_of(q):
+        return packed["flux"] * packed["mask"] - model(q)
+
+    weight = get_loss(loss)
+
+    def sw_of(q):
+        """Sqrt of the IRLS weights (1 for 'linear', so chi2 unchanged)."""
+        if loss == "linear":
+            return jnp.ones_like(packed["flux"])
+        return jnp.sqrt(jax.lax.stop_gradient(weight(residual_of(q) / sigma, f_scale)))
+
+    def obj(q):
+        rw = sw_of(q) * residual_of(q)
+        return rw @ cinv(rw)
 
     def step(carry, _):
-        q, damping, chi2_ = carry
-        residual = packed["flux"] * packed["mask"] - model(q)
-        J = jax.jacfwd(model)(q)                      # (npoints, 4)
+        q, damping, obj_ = carry
+        sw = sw_of(q)
+        residual_w = sw * residual_of(q)
+        J = sw[:, None] * jax.jacfwd(model)(q)            # (npoints, 4), weights stopped
         CJ = cinv(J)
-        A = J.T @ CJ                                  # (4, 4) normal matrix
-        q_new = q + jnp.linalg.solve(A + damping * jnp.diag(jnp.diag(A) + 1e-12), CJ.T @ residual)
-        chi2_new = chi2(q_new)
-        # accept the step if the chi2 decreases (and trust the quadratic model more)
-        better = chi2_new < chi2_
+        A = J.T @ CJ                                      # (4, 4) normal matrix
+        q_new = q + jnp.linalg.solve(A + damping * jnp.diag(jnp.diag(A) + 1e-12), CJ.T @ residual_w)
+        obj_new = obj(q_new)
+        # accept the step if the objective decreases (and trust the quadratic model more)
+        better = obj_new < obj_
         return (jnp.where(better, q_new, q), jnp.where(better, damping * 0.3, damping * 10.),
-                jnp.where(better, chi2_new, chi2_)), None
+                jnp.where(better, obj_new, obj_)), None
 
-    (q, _, chi2_), _ = jax.lax.scan(step, (q0, 1e-3, chi2(q0)), None, length=niter)
-    cov_q = 2. * jnp.linalg.inv(jax.hessian(chi2)(q))     # as Minuit HESSE
-    return q, chi2_, cov_q
+    (q, _, obj_), _ = jax.lax.scan(step, (q0, 1e-3, obj(q0)), None, length=niter)
+    cov_q = 2. * jnp.linalg.inv(jax.hessian(obj)(q))       # as Minuit HESSE
+    return q, obj_, cov_q
 
 
-def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10, nrefit=10, tol=0.1):
+def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10, nrefit=10, tol=0.1,
+            loss="linear", f_scale=1.0):
     """Fit one target, following ``sncosmo.fit_lc`` for the model covariance.
 
     A first fit without model covariance, then (if `modelcov`) refits with
@@ -200,33 +234,57 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
     modelcov, niter, niter_refit, nrefit, tol : optional
         See :func:`fit_batch`.
 
+    loss, f_scale : optional
+        Robust loss and its tuning scale (see :func:`levenberg_marquardt`).
+        The refits standardise the residual with the full diagonal variance
+        ``err^2 + flux^2 * rvar`` at the current best fit.
+
     Returns
     -------
     dict
-        theta, cov, chi2, ndof, converged and nrefit.
+        theta, cov, chi2 (the plain chi2 at the best fit), robust_loss (the
+        objective minimised, only if `loss` is not 'linear'), ndof, converged
+        and nrefit.
     """
     scale = jnp.array([1., theta0[1], 1., 1.])       # x0 rescaled to ~1
-    q, chi2, cov_q = levenberg_marquardt(theta0 / scale, scale, packed, grid,
-                                         get_cinv_operator(packed), niter)
+    q, obj, cov_q = levenberg_marquardt(theta0 / scale, scale, packed, grid,
+                                        get_cinv_operator(packed), niter, loss, f_scale,
+                                        packed["err"])
     nrefit_done, converged = jnp.array(0), jnp.array(True)
 
     if modelcov:
         def refit(carry, _):
-            q, chi2, cov_q, converged, nrefit_done = carry
+            q, obj, cov_q, converged, nrefit_done = carry
             # model covariance at the current best fit (not differentiated)
-            cinv = get_cinv_operator(packed, jax.lax.stop_gradient(q * scale), grid, nbands)
-            q_new, chi2_new, cov_new = levenberg_marquardt(q, scale, packed, grid, cinv, niter_refit)
+            theta = jax.lax.stop_gradient(q * scale)
+            cinv = get_cinv_operator(packed, theta, grid, nbands)
+            sigma = None
+            if loss != "linear":
+                rvar, _ = rvar_and_cdisp(theta, packed, grid)
+                sigma = jnp.sqrt(packed["err"] ** 2 + bandflux(theta, packed, grid) ** 2 * rvar)
+            q_new, obj_new, cov_new = levenberg_marquardt(q, scale, packed, grid, cinv, niter_refit,
+                                                          loss, f_scale, sigma)
             moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
             # once converged, keep the values (scan has a fixed length)
-            return (jnp.where(converged, q, q_new), jnp.where(converged, chi2, chi2_new),
+            return (jnp.where(converged, q, q_new), jnp.where(converged, obj, obj_new),
                     jnp.where(converged, cov_q, cov_new), converged | moved_little,
                     nrefit_done + (~converged)), None
 
-        (q, chi2, cov_q, converged, nrefit_done), _ = jax.lax.scan(
-            refit, (q, chi2, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
+        (q, obj, cov_q, converged, nrefit_done), _ = jax.lax.scan(
+            refit, (q, obj, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
 
-    return dict(theta=q * scale, cov=cov_q * jnp.outer(scale, scale), chi2=chi2,
-                ndof=jnp.sum(packed["mask"]) - 4, converged=converged, nrefit=nrefit_done)
+    out = dict(theta=q * scale, cov=cov_q * jnp.outer(scale, scale), ndof=jnp.sum(packed["mask"]) - 4,
+               converged=converged, nrefit=nrefit_done)
+    if loss == "linear":
+        out["chi2"] = obj
+    else:
+        # report the plain chi2 (comparable to sncosmo) and the objective minimised
+        theta = jax.lax.stop_gradient(q * scale)
+        cinv = get_cinv_operator(packed, theta, grid, nbands) if modelcov else get_cinv_operator(packed)
+        residual = (packed["flux"] * packed["mask"] - bandflux(theta, packed, grid) * packed["mask"])
+        out["chi2"] = residual @ cinv(residual)
+        out["robust_loss"] = obj
+    return out
 
 
 # ================== #
@@ -235,9 +293,9 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
 #                    #
 # ================== #
 @partial(jax.jit, static_argnames=("grid", "nbands", "modelcov", "niter", "niter_refit",
-                                   "nrefit", "tol"))
+                                   "nrefit", "tol", "loss", "f_scale"))
 def fit_batch(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10,
-              nrefit=10, tol=0.1):
+              nrefit=10, tol=0.1, loss="linear", f_scale=1.0):
     """Fit a batch of targets (vectorised :func:`fit_one`).
 
     Parameters
@@ -272,13 +330,16 @@ def fit_batch(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit
         Refits stop when all parameters move by less than `tol` sigma.
         The default is 0.1 (as sncosmo).
 
+    loss, f_scale : optional
+        Robust loss and its tuning scale (see :func:`levenberg_marquardt`).
+
     Returns
     -------
     dict
         theta, cov, chi2, ndof, converged and nrefit, one entry per target.
     """
     return jax.vmap(lambda theta_, packed_: fit_one(theta_, packed_, grid, nbands, modelcov, niter,
-                                                    niter_refit, nrefit, tol))(theta0, packed)
+                                                    niter_refit, nrefit, tol, loss, f_scale))(theta0, packed)
 
 
 @partial(jax.jit, static_argnames=("grid", "t0_offsets", "c_values"))
