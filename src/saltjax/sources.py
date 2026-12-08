@@ -105,7 +105,7 @@ def fit_lc(data, targets, source="salt2", version=None, **kwargs):
         `phase_range`, `guess`, `effects`, `effect_names`, `effect_frames`,
         `mwebv_key`, `mw_r_v`, `batch_points`, `minsnr`, `time_key`,
         `progress_bar`. SALT only: e.g. `modelcov`, `c_max`, `nrefit`, `loss`,
-        `f_scale`.
+        `f_scale`, `vary`, `bandpasses`.
         Time series only: `t0_offsets`, `niter`. See :func:`saltjax.fit.fit_salt`
         and :func:`saltjax.timeseries.fit_timeseries` (also for the defaults,
         e.g. `phase_range`).

@@ -14,6 +14,7 @@ same kernel in wavelength: cubic at every phase node ("regular" tables), and
 linear for the two nodes of each edge interval ("edge" tables).
 """
 
+import hashlib
 import math
 import os
 from functools import lru_cache
@@ -30,7 +31,8 @@ from .kernel import kernel_weights
 __all__ = ["get_salt_source", "build_tables", "get_tables",
            # building blocks
            "Surface", "load_surfaces", "check_surface_grids", "get_modeldir", "get_ncolor_terms",
-           "get_band_grids", "get_max_colorlaw_deviation", "get_covariance_tables", "pad_band_grids",
+           "get_band_grids", "get_bandpass", "bandpass_digest", "band_key",
+           "get_max_colorlaw_deviation", "get_covariance_tables", "pad_band_grids",
            "clear_cache", "cache_info"]
 
 LN10_04 = -0.4 * np.log(10)
@@ -356,6 +358,62 @@ def get_ncolor_terms(xmax, tol=1e-13):
 
 # ================== #
 #                    #
+#   Bands            #
+#                    #
+# ================== #
+def get_bandpass(band):
+    """The ``sncosmo.Bandpass`` of a band: a registered name or an instance (as-is).
+
+    Parameters
+    ----------
+    band : str or sncosmo.Bandpass
+        Name of a sncosmo-registered bandpass, or a ``sncosmo.Bandpass``
+        instance (e.g. an effective bandpass built from a survey filterlib).
+
+    Returns
+    -------
+    sncosmo.Bandpass
+        The bandpass.
+    """
+    return band if isinstance(band, sncosmo.Bandpass) else sncosmo.get_bandpass(band)
+
+
+def bandpass_digest(bandpass):
+    """Short digest of the transmission of a bandpass (its cache identity)."""
+    return hashlib.sha1(np.asarray(bandpass.wave, dtype=np.float64).tobytes()
+                        + np.asarray(bandpass.trans, dtype=np.float64).tobytes()).hexdigest()[:16]
+
+
+def band_key(band):
+    """Hashable identity of a band for the table cache of :func:`get_tables`.
+
+    A name maps to itself; a bandpass instance maps to a ``(name, digest)``
+    key, so that two identical effective bandpasses share their tables even
+    when they are different objects (a survey builds them per observation),
+    while same-named bandpasses with different transmissions do not.
+    """
+    if not isinstance(band, sncosmo.Bandpass):
+        return band
+    return (band.name or "", bandpass_digest(band))
+
+
+# band_key -> bandpass instance, for the cached build of custom bandpasses
+# (lru_cache keys must be hashable; the instances are resolved through here)
+_CUSTOM_BANDPASSES = {}
+
+
+def _register_bandpasses(bandpasses):
+    """Register {band_key: instance} for _get_cached_tables_ to resolve."""
+    _CUSTOM_BANDPASSES.update(bandpasses)
+
+
+def _resolve_band(key):
+    """Band name or registered instance for a cache key (see :func:`band_key`)."""
+    return _CUSTOM_BANDPASSES[key] if isinstance(key, tuple) else key
+
+
+# ================== #
+#                    #
 #   Tables           #
 #                    #
 # ================== #
@@ -380,8 +438,12 @@ def build_tables(bands, zmin, zmax, source="salt2", version=None, modeldir=None,
 
     Parameters
     ----------
-    bands : list of str
-        Names of the (sncosmo-registered) bandpasses.
+    bands : list of str or sncosmo.Bandpass
+        Bandpasses: names of the sncosmo-registered bandpasses, or
+        ``sncosmo.Bandpass`` instances (e.g. effective bandpasses built
+        from a survey filterlib). The ``name`` of an instance labels the
+        observations in the 'band' column of the data (like the str bands);
+        it must be unique among the bands.
 
     zmin, zmax : float
         Redshift range to tabulate.
@@ -448,10 +510,13 @@ def build_tables(bands, zmin, zmax, source="salt2", version=None, modeldir=None,
                                              relative_var=relative_var, spacing=spacing)
 
     band_wave, band_base, band_wgt, band_range = pad_band_grids(band_grids)
+    labels = [band if isinstance(band, str) else band.name for band in bands]
+    if len(set(labels)) != len(labels):
+        raise ValueError(f"band names must be unique when bandpass instances are used: {labels}")
     return dict(F=F, Fe=Fe, V=V, Ve=Ve, CD=CD,
                 M=np.stack([surfaces["M0"].values, surfaces["M1"].values]), M_wave=surfaces["M0"].wave,
                 band_wave=band_wave, band_base=band_base, band_wgt=band_wgt,
-                zgrid=zgrid, phM=surfaces["M0"].phase, phV=surfaces["LCRV00"].phase, bands=list(bands),
+                zgrid=zgrid, phM=surfaces["M0"].phase, phV=surfaces["LCRV00"].phase, bands=labels,
                 band_range=band_range, wave_range=(src.minwave(), src.maxwave()),
                 nc=ncolor, relative_var=relative_var, source=src)
 
@@ -461,8 +526,10 @@ def get_band_grids(bands, spacing=5.):
 
     Parameters
     ----------
-    bands : list of str
-        Names of the (sncosmo-registered) bandpasses.
+    bands : list of str or sncosmo.Bandpass
+        Bandpasses: names of the sncosmo-registered bandpasses, or
+        ``sncosmo.Bandpass`` instances (e.g. effective bandpasses built
+        from a survey filterlib, see :func:`get_tables`).
 
     spacing : float, optional
         Wavelength step of the integration [A]. The default is 5.
@@ -477,7 +544,7 @@ def get_band_grids(bands, spacing=5.):
     ab = sncosmo.get_magsystem("ab")
     band_grids = []
     for band_ in bands:
-        bandpass = sncosmo.get_bandpass(band_)
+        bandpass = get_bandpass(band_)
         wave, dwave = integration_grid(bandpass.minwave(), bandpass.maxwave(), spacing)
         wgt = wave * bandpass(wave)
         band_grids.append(dict(bp=bandpass, wave=wave, wgt=wgt,
@@ -643,8 +710,11 @@ def get_tables(bands, source, zmin, zmax, c_max=1.5, dz=2.5e-4, modeldir=None):
 
     Parameters
     ----------
-    bands : list of str
-        Names of the bandpasses.
+    bands : list of str or sncosmo.Bandpass
+        Bandpasses: names of the sncosmo-registered bandpasses, or
+        ``sncosmo.Bandpass`` instances (e.g. effective bandpasses built from
+        a survey filterlib). Instances are cached by a digest of their
+        transmission (see :func:`band_key`).
 
     source : sncosmo.SALT2Source or sncosmo.SALT3Source
         SALT source (see :func:`get_salt_source`).
@@ -676,15 +746,18 @@ def get_tables(bands, source, zmin, zmax, c_max=1.5, dz=2.5e-4, modeldir=None):
     # registered sources are cached by (name, version), others by instance
     key = (source.name, source.version) if source.name is not None else (source, None)
     modeldir = None if modeldir is None else os.path.abspath(modeldir)
-    return _get_cached_tables_(tuple(bands), *key, modeldir, float(zmin), float(zmax),
+    band_keys = tuple(band_key(band) for band in bands)
+    _register_bandpasses({band_key(band): band for band in bands
+                          if isinstance(band, sncosmo.Bandpass)})
+    return _get_cached_tables_(band_keys, *key, modeldir, float(zmin), float(zmax),
                                float(c_max), float(dz))
 
 
 @lru_cache(maxsize=16)
 def _get_cached_tables_(bands, source, version, modeldir, zmin, zmax, c_max, dz):
     """Cached :func:`build_tables` (arguments must be hashable, see :func:`get_tables`)."""
-    return build_tables(list(bands), zmin, zmax, source=source, version=version,
-                        modeldir=modeldir, c_max=c_max, dz=dz)
+    return build_tables([_resolve_band(key) for key in bands], zmin, zmax, source=source,
+                        version=version, modeldir=modeldir, c_max=c_max, dz=dz)
 
 
 def clear_cache():

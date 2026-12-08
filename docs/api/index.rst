@@ -83,6 +83,9 @@ The steps of :func:`~tables.build_tables`, the SALT surfaces, and the cache.
    tables.check_surface_grids
    tables.get_modeldir
    tables.get_band_grids
+   tables.get_bandpass
+   tables.bandpass_digest
+   tables.band_key
    tables.get_max_colorlaw_deviation
    tables.get_ncolor_terms
    tables.get_covariance_tables

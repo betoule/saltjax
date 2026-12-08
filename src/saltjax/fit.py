@@ -45,7 +45,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
              guess="data", source="salt2", version=None, modeldir=None,
              effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
              c_max=1.5, dz=2.5e-4, batch_points=2048, minsnr=5., nrefit=10,
-             loss="linear", f_scale=1.0, vary=None,
+             loss="linear", f_scale=1.0, vary=None, bandpasses=None,
              time_key=None, progress_bar=False, verbose=False):
     """Fit a SALT model on many lightcurves at once, reproducing ``sncosmo.fit_lc``.
 
@@ -182,6 +182,15 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         parameters come back in the results with their fixed value and a
         zero error/covariance. The default is None.
 
+    bandpasses : dict or None, optional
+        Effective bandpasses, ``{label: sncosmo.Bandpass}``, replacing the
+        sncosmo-registered bandpasses of the labels in the 'band' column of
+        `data` (e.g. bandpasses built from a survey filterlib, position- or
+        CCD-dependent). Each instance must carry the label as its ``name``.
+        The tables are cached per transmission, so identical effective
+        bandpasses share them. If None, the registered bandpasses are used.
+        The default is None.
+
     time_key : str or None, optional
         Time column of the lightcurves (None: 'time', 'mjd' or 'jd').
         The default is None.
@@ -256,6 +265,14 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
     src = get_salt_source(source, version)
     truth = targets.loc[indexes]
     bands = sorted(data.loc[indexes]["band"].unique())
+    if bandpasses is not None:
+        missing = [b for b in bands if b not in bandpasses]
+        if missing:
+            raise ValueError(f"bandpasses must provide an instance for every band in the data: {missing}")
+        wrong = [b for b in bands if bandpasses[b].name != b]
+        if wrong:
+            raise ValueError(f"bandpasses: the name of each instance must match its label in the data: {wrong}")
+        bands = [bandpasses[b] for b in bands]
     tables = get_tables(bands, src, truth["z"].min(), truth["z"].max(), c_max=c_max, dz=dz,
                         modeldir=modeldir)
     grid, nbands = phase_grids(tables), len(tables["bands"])
@@ -288,7 +305,8 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
 def residual_weights(data, results, targets, source="salt2", version=None, modeldir=None,
                      modelcov=True, phase_range=[-10, 40],
                      effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv",
-                     mw_r_v=3.1, c_max=1.5, dz=2.5e-4, loss="tukey", f_scale=1.0, time_key=None):
+                     mw_r_v=3.1, c_max=1.5, dz=2.5e-4, loss="tukey", f_scale=1.0,
+                     bandpasses=None, time_key=None):
     """Standardised residuals and IRLS weights of each point at the fitted parameters.
 
     Companion of :func:`fit_salt` / :func:`saltjax.fit_lc` with a robust `loss`:
@@ -385,6 +403,8 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
     src = get_salt_source(source, version)
     truth = targets.loc[indexes]
     bands = sorted(data.loc[indexes]["band"].unique())
+    if bandpasses is not None:
+        bands = [bandpasses[b] for b in bands]
     tables = get_tables(bands, src, truth["z"].min(), truth["z"].max(), c_max=c_max, dz=dz,
                         modeldir=modeldir)
     grid = phase_grids(tables)
