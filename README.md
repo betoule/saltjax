@@ -99,6 +99,13 @@ outliers = w < 0.5     # tukey: w < 0.5 beyond ~2 sigma, w = 0 beyond 4.7
 
 See the [robust loss](docs/examples/robust_loss.ipynb) notebook for the losses and a simulation study.
 
+Fit a subset of the parameters, as in ``sncosmo.fit_lc(data, model, vary)`` — the others keep the value given in `targets` (useful e.g. to scan a grid of fixed peak times):
+
+```python
+results = saltjax.fit_lc(data, targets, source="salt3", vary=["x0", "x1", "c"])
+results["t0"]       # exactly the value from targets; t0_err and its covariances are 0
+```
+
 Check a time-series fit by eye (give the same effects as the fit, if any):
 
 ```python

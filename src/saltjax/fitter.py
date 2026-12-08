@@ -12,6 +12,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
+import numpy as np
 import jax
 import jax.numpy as jnp
 
@@ -113,19 +114,21 @@ def get_cinv_operator(packed, theta=None, grid=None, nbands=None):
 
 
 def levenberg_marquardt(q0, scale, packed, grid, cinv, niter, loss="linear", f_scale=1.0,
-                        sigma=None):
+                        sigma=None, base=None, free=None):
     """Minimise r^T C^-1 r (or its robust counterpart), with r = flux - model, by Levenberg-Marquardt.
 
     The parameters are rescaled (``theta = q * scale``) so that they are all
-    of order 1 (x0 is ~1e-5).
+    of order 1 (x0 is ~1e-5). Only the parameters of `free` are fitted: the
+    model theta is ``base`` with its entries `free` set to ``q * scale``, so
+    fixed parameters keep their `base` value.
 
     Parameters
     ----------
     q0 : jax.Array
-        Initial rescaled parameters, shape (4,).
+        Initial rescaled free parameters, shape (nfree,).
 
     scale : jax.Array
-        Scale of each parameter, shape (4,).
+        Scale of each free parameter, shape (nfree,).
 
     packed : dict
         Packed arrays of the target.
@@ -153,24 +156,40 @@ def levenberg_marquardt(q0, scale, packed, grid, cinv, niter, loss="linear", f_s
         Standard deviation of each point used to standardise the residual,
         shape (npoints,). Required if `loss` is not 'linear'. The default is None.
 
+    base : jax.Array or None, optional
+        Full (4,) model theta holding the values of the fixed parameters (the
+        entries `free` are ignored, taken from q). If None, zeros: all four
+        parameters free. The default is None.
+
+    free : numpy.ndarray or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c). If None, all four.
+        The default is None. Must be static (it sets the shapes of q and J).
+
     Returns
     -------
     q : jax.Array
-        Best-fit rescaled parameters.
+        Best-fit rescaled free parameters, shape (nfree,).
 
     obj : jax.Array
         Objective (chi2 for `loss='linear'`) at `q`.
 
     cov_q : jax.Array
-        Covariance of `q`: 2 x the inverse Hessian of the objective (as Minuit HESSE).
-        For a robust loss this is only approximate (it ignores the residual
-        dependence of the weights).
+        Covariance of `q` (the free parameters): 2 x the inverse Hessian of the
+        objective (as Minuit HESSE). For a robust loss this is only approximate
+        (it ignores the residual dependence of the weights).
     """
     if loss != "linear" and sigma is None:
         raise ValueError("sigma is required when loss is not 'linear'")
 
+    free = np.arange(4) if free is None else np.asarray(free)
+    base = jnp.zeros(4) if base is None else base
+
+    def theta_of(q):
+        """Full (t0, x0, x1, c): base with the free entries set to q * scale."""
+        return base.at[free].set(q * scale)
+
     def model(q):
-        return bandflux(q * scale, packed, grid) * packed["mask"]
+        return bandflux(theta_of(q), packed, grid) * packed["mask"]
 
     def residual_of(q):
         return packed["flux"] * packed["mask"] - model(q)
@@ -207,7 +226,7 @@ def levenberg_marquardt(q0, scale, packed, grid, cinv, niter, loss="linear", f_s
 
 
 def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10, nrefit=10, tol=0.1,
-            loss="linear", f_scale=1.0):
+            loss="linear", f_scale=1.0, free=None):
     """Fit one target, following ``sncosmo.fit_lc`` for the model covariance.
 
     A first fit without model covariance, then (if `modelcov`) refits with
@@ -220,7 +239,7 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
     Parameters
     ----------
     theta0 : jax.Array
-        Initial (t0, x0, x1, c).
+        Initial (t0, x0, x1, c); the fixed parameters keep this value.
 
     packed : dict
         Packed arrays of the target.
@@ -239,31 +258,42 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
         The refits standardise the residual with the full diagonal variance
         ``err^2 + flux^2 * rvar`` at the current best fit.
 
+    free : numpy.ndarray or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c); the others stay
+        at their `theta0` value (e.g. ``[1, 2, 3]`` to fit x0, x1, c at fixed
+        t0 — a grid node). If None, all four. The default is None.
+
     Returns
     -------
     dict
-        theta, cov, chi2 (the plain chi2 at the best fit), robust_loss (the
-        objective minimised, only if `loss` is not 'linear'), ndof, converged
-        and nrefit.
+        theta, cov (free parameters), chi2 (the plain chi2 at the best fit),
+        robust_loss (the objective minimised, only if `loss` is not 'linear'),
+        ndof (npoints - nfree), converged and nrefit.
     """
-    scale = jnp.array([1., theta0[1], 1., 1.])       # x0 rescaled to ~1
-    q, obj, cov_q = levenberg_marquardt(theta0 / scale, scale, packed, grid,
+    free = np.arange(4) if free is None else np.asarray(free)
+    full_scale = jnp.array([1., theta0[1], 1., 1.])        # x0 rescaled to ~1
+    scale = full_scale[free]
+    q = theta0[free] / scale
+    q, obj, cov_q = levenberg_marquardt(q, scale, packed, grid,
                                         get_cinv_operator(packed), niter, loss, f_scale,
-                                        packed["err"])
+                                        packed["err"], base=theta0, free=free)
     nrefit_done, converged = jnp.array(0), jnp.array(True)
+
+    def theta_of(q_):
+        return theta0.at[free].set(q_ * scale)
 
     if modelcov:
         def refit(carry, _):
             q, obj, cov_q, converged, nrefit_done = carry
             # model covariance at the current best fit (not differentiated)
-            theta = jax.lax.stop_gradient(q * scale)
+            theta = jax.lax.stop_gradient(theta_of(q))
             cinv = get_cinv_operator(packed, theta, grid, nbands)
             sigma = None
             if loss != "linear":
                 rvar, _ = rvar_and_cdisp(theta, packed, grid)
                 sigma = jnp.sqrt(packed["err"] ** 2 + bandflux(theta, packed, grid) ** 2 * rvar)
             q_new, obj_new, cov_new = levenberg_marquardt(q, scale, packed, grid, cinv, niter_refit,
-                                                          loss, f_scale, sigma)
+                                                          loss, f_scale, sigma, base=theta0, free=free)
             moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
             # once converged, keep the values (scan has a fixed length)
             return (jnp.where(converged, q, q_new), jnp.where(converged, obj, obj_new),
@@ -273,13 +303,16 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
         (q, obj, cov_q, converged, nrefit_done), _ = jax.lax.scan(
             refit, (q, obj, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
 
-    out = dict(theta=q * scale, cov=cov_q * jnp.outer(scale, scale), ndof=jnp.sum(packed["mask"]) - 4,
+    out = dict(theta=theta_of(q),
+               cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))]
+                   .set(cov_q * jnp.outer(scale, scale)),      # fixed parameters: zero covariance
+               ndof=jnp.sum(packed["mask"]) - len(free),
                converged=converged, nrefit=nrefit_done)
     if loss == "linear":
         out["chi2"] = obj
     else:
         # report the plain chi2 (comparable to sncosmo) and the objective minimised
-        theta = jax.lax.stop_gradient(q * scale)
+        theta = jax.lax.stop_gradient(theta_of(q))
         cinv = get_cinv_operator(packed, theta, grid, nbands) if modelcov else get_cinv_operator(packed)
         residual = (packed["flux"] * packed["mask"] - bandflux(theta, packed, grid) * packed["mask"])
         out["chi2"] = residual @ cinv(residual)
@@ -293,9 +326,9 @@ def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=1
 #                    #
 # ================== #
 @partial(jax.jit, static_argnames=("grid", "nbands", "modelcov", "niter", "niter_refit",
-                                   "nrefit", "tol", "loss", "f_scale"))
+                                   "nrefit", "tol", "loss", "f_scale", "free"))
 def fit_batch(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10,
-              nrefit=10, tol=0.1, loss="linear", f_scale=1.0):
+              nrefit=10, tol=0.1, loss="linear", f_scale=1.0, free=None):
     """Fit a batch of targets (vectorised :func:`fit_one`).
 
     Parameters
@@ -333,17 +366,23 @@ def fit_batch(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit
     loss, f_scale : optional
         Robust loss and its tuning scale (see :func:`levenberg_marquardt`).
 
+    free : tuple of int or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c) (see
+        :func:`fit_one`); a static argument (it sets the shape of the fit).
+        If None, all four. The default is None.
+
     Returns
     -------
     dict
         theta, cov, chi2, ndof, converged and nrefit, one entry per target.
     """
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
     return jax.vmap(lambda theta_, packed_: fit_one(theta_, packed_, grid, nbands, modelcov, niter,
-                                                    niter_refit, nrefit, tol, loss, f_scale))(theta0, packed)
+                                                    niter_refit, nrefit, tol, loss, f_scale, free))(theta0, packed)
 
 
-@partial(jax.jit, static_argnames=("grid", "t0_offsets", "c_values"))
-def initial_batch(packed, theta_in, grid, t0_offsets=(0.,), c_values=None):
+@partial(jax.jit, static_argnames=("grid", "t0_offsets", "c_values", "free"))
+def initial_batch(packed, theta_in, grid, t0_offsets=(0.,), c_values=None, free=None):
     """Get the initial guess of a batch of targets.
 
     t0 is scanned over `t0_offsets` (and c over `c_values`, if given), x0 is
@@ -366,11 +405,18 @@ def initial_batch(packed, theta_in, grid, t0_offsets=(0.,), c_values=None):
     c_values : tuple or None, optional
         Colors to try. If None, the starting c. The default is None.
 
+    free : tuple of int or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c); the scan may
+        change them only, the others keep their `theta_in` value. If None,
+        all four. The default is None.
+
     Returns
     -------
     jax.Array
         Initial (t0, x0, x1, c), shape (ntargets, 4).
     """
+    free_ = np.asarray(range(4)) if free is None else np.asarray([int(i) for i in free])
+
     # grid of (t0 offset, c) trials; c = nan means "keep the starting c"
     dt0, color = jnp.meshgrid(jnp.asarray(t0_offsets),
                               jnp.asarray(c_values if c_values is not None else (jnp.nan,)))
@@ -390,7 +436,10 @@ def initial_batch(packed, theta_in, grid, t0_offsets=(0.,), c_values=None):
             return theta_trial.at[1].set(x0), jnp.sum(weight * (packed_["flux"] - x0 * model_flux) ** 2)
 
         thetas, chi2 = jax.vmap(trial)(dt0, color)
-        return thetas[jnp.argmin(chi2)]
+        best = thetas[jnp.argmin(chi2)]
+        # the fixed parameters never move: restore them from theta_in
+        fixed = np.setdiff1d(np.arange(4), free_)
+        return best.at[fixed].set(theta_[fixed])
 
     return jax.vmap(initial_one)(packed, theta_in)
 

@@ -45,7 +45,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
              guess="data", source="salt2", version=None, modeldir=None,
              effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
              c_max=1.5, dz=2.5e-4, batch_points=2048, minsnr=5., nrefit=10,
-             loss="linear", f_scale=1.0,
+             loss="linear", f_scale=1.0, vary=None,
              time_key=None, progress_bar=False, verbose=False):
     """Fit a SALT model on many lightcurves at once, reproducing ``sncosmo.fit_lc``.
 
@@ -173,6 +173,15 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         Tuning scale of `loss`, in units of the point standard deviation
         (sigma). The default is 1.0 (standard tuning of each loss).
 
+    vary : list of str or None, optional
+        Parameters to fit, as in ``sncosmo.fit_lc(data, model, vary)``: a
+        subset of ['t0', 'x0', 'x1', 'c']. The others stay FIXED at the value
+        of their column in `targets` (that column is required, e.g. 't0' to
+        fit a grid node at fixed t0). If None, all four are fitted. The
+        initial guess scan only scans the fitted parameters. The fixed
+        parameters come back in the results with their fixed value and a
+        zero error/covariance. The default is None.
+
     time_key : str or None, optional
         Time column of the lightcurves (None: 'time', 'mjd' or 'jd').
         The default is None.
@@ -225,6 +234,20 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         raise ValueError(f"guess must be 'data' or 'truth', not {guess!r}")
     get_loss(loss)    # raise ValueError now, before the tabulation and the compilation
 
+    # which parameters are fitted (static: it shapes the compiled fit)
+    if vary is None:
+        free = tuple(range(len(PARAMS)))
+    else:
+        unknown = [p for p in vary if p not in PARAMS]
+        if unknown:
+            raise ValueError(f"vary: {unknown} not in {PARAMS}")
+        free = tuple(i for i, p in enumerate(PARAMS) if p in vary)
+        if not free:
+            raise ValueError("vary must contain at least one parameter")
+        missing = [PARAMS[i] for i in range(len(PARAMS)) if i not in free and PARAMS[i] not in targets.columns]
+        if missing:
+            raise ValueError(f"targets must provide a column for each fixed parameter: {missing}")
+
     if indexes is None:
         indexes = data.index.get_level_values(0).unique()
     indexes = list(indexes)
@@ -248,15 +271,16 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         fittable = select_fittable(packed, minsnr=minsnr)
 
         # Fit, by batches
-        theta_in, scan = get_initial_theta(packed, truth, guess=guess)
+        theta_in, scan = get_initial_theta(packed, truth, guess=guess, free=free)
         batches = get_batches(packed, theta_in, fittable, batch_points=batch_points)
         out = fit_batches(batches, grid, nbands, scan=scan, modelcov=modelcov, nrefit=nrefit,
-                          progress_bar=progress_bar, verbose=verbose, loss=loss, f_scale=f_scale)
+                          progress_bar=progress_bar, verbose=verbose, loss=loss, f_scale=f_scale,
+                          free=free)
 
     if not out:
         return pandas.DataFrame(columns=PARAMS)
 
-    results = get_results_table(out, packed, indexes, index_name=targets.index.name)
+    results = get_results_table(out, packed, indexes, index_name=targets.index.name, free=free)
     check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit)
     return results
 
@@ -452,7 +476,7 @@ def select_fittable(packed, minsnr=5.):
     return detected & constrained
 
 
-def get_initial_theta(packed, truth, guess="data"):
+def get_initial_theta(packed, truth, guess="data", free=None):
     """Get the starting (t0, x0, x1, c) of each target, and the scan of the initial guess.
 
     The returned values are refined by :func:`saltjax.fitter.initial_batch`,
@@ -472,6 +496,13 @@ def get_initial_theta(packed, truth, guess="data"):
         (within +-25 days, 1-day steps) and c (`C_VALUES`). 'truth': the
         targets' t0, x1 and c (no scan). The default is 'data'.
 
+    free : tuple of int or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c) (see
+        :func:`saltjax.fitter.fit_one`). The fixed parameters take their
+        value from the corresponding `truth` column (required), and the
+        guess scan does not scan them. If None, all four. The default is
+        None.
+
     Returns
     -------
     theta_in : numpy.ndarray
@@ -484,8 +515,11 @@ def get_initial_theta(packed, truth, guess="data"):
     Raises
     ------
     ValueError
-        If `guess` is not 'data' or 'truth'.
+        If `guess` is not 'data' or 'truth', or if a fixed parameter has no
+        `truth` column.
     """
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
+
     if guess == "truth":
         t0_x1_c = truth[["t0", "x1", "c"]].to_numpy(float)
         scan = dict(t0_offsets=(0.,))
@@ -499,6 +533,19 @@ def get_initial_theta(packed, truth, guess="data"):
         raise ValueError(f"guess must be 'data' or 'truth', not {guess!r}")
 
     theta_in = np.column_stack([t0_x1_c[:, 0], np.ones(len(t0_x1_c)), t0_x1_c[:, 1], t0_x1_c[:, 2]])
+
+    # fixed parameters: value from the targets, and no scan of them
+    missing = [PARAMS[i] for i in range(4) if i not in free and PARAMS[i] not in truth.columns]
+    if missing:
+        raise ValueError(f"targets must provide a column for each fixed parameter: {missing}")
+    for i in range(4):
+        if i not in free:
+            theta_in[:, i] = truth[PARAMS[i]].to_numpy(float)
+    if 0 not in free:
+        scan["t0_offsets"] = (0.,)
+    if 3 not in free:
+        scan["c_values"] = (float("nan"),)    # nan: keep the starting (fixed) c
+
     return theta_in, scan
 
 
@@ -576,7 +623,7 @@ def get_batches(packed, theta_in, fittable, batch_points=2048):
 
 
 def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_bar=False, verbose=False,
-                loss="linear", f_scale=1.0):
+                loss="linear", f_scale=1.0, free=None):
     """Compile (in parallel, once per shape) and run the fit of each batch.
 
     Parameters
@@ -608,6 +655,10 @@ def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_
     loss, f_scale : optional
         Robust loss and its tuning scale (see :func:`saltjax.fitter.levenberg_marquardt`).
 
+    free : tuple of int or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c) (see
+        :func:`saltjax.fitter.fit_one`). If None, all four. The default is None.
+
     Returns
     -------
     dict
@@ -616,9 +667,10 @@ def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_
         'pos', the row of each fitted target in the packed arrays. Empty if
         there is no batch.
     """
-    init_static = dict(grid=grid, **scan)
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
+    init_static = dict(grid=grid, free=free, **scan)
     fit_static = dict(grid=grid, nbands=nbands, modelcov=modelcov, nrefit=nrefit,
-                      loss=loss, f_scale=f_scale)
+                      loss=loss, f_scale=f_scale, free=free)
 
     pbar = None
     if progress_bar:
@@ -653,7 +705,7 @@ def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_
     return {key_: np.concatenate(values_) for key_, values_ in out.items()}
 
 
-def get_results_table(out, packed, indexes, index_name=None):
+def get_results_table(out, packed, indexes, index_name=None, free=None):
     """Gather the fit outputs in a table, one row per fitted target.
 
     Parameters
@@ -670,6 +722,11 @@ def get_results_table(out, packed, indexes, index_name=None):
     index_name : str or None, optional
         Name of the index of the table. The default is None.
 
+    free : tuple of int or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c): only their
+        variances enter the `valid` flag; the fixed parameters get a zero
+        error. If None, all four. The default is None.
+
     Returns
     -------
     pandas.DataFrame
@@ -677,13 +734,18 @@ def get_results_table(out, packed, indexes, index_name=None):
     """
     out = dict(out)
     pos = out.pop("pos")
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
     results = pandas.DataFrame(out["theta"], columns=PARAMS, index=np.asarray(indexes)[pos])
 
     # errors and covariance; valid: finite covariance with positive variances
+    # for the fitted parameters (fixed parameters have zero covariance)
     variances = np.diagonal(out["cov"], axis1=1, axis2=2)
-    valid = np.all(np.isfinite(out["cov"]), axis=(1, 2)) & np.all(variances > 0, axis=1)
+    valid = np.all(np.isfinite(out["cov"]), axis=(1, 2)) & np.all(variances[:, list(free)] > 0, axis=1)
     for i, param_i in enumerate(PARAMS):
-        results[f"{param_i}_err"] = np.sqrt(np.where(variances[:, i] > 0, variances[:, i], np.nan))
+        if i in free:
+            results[f"{param_i}_err"] = np.sqrt(np.where(variances[:, i] > 0, variances[:, i], np.nan))
+        else:
+            results[f"{param_i}_err"] = 0.0
         for j, param_j in enumerate(PARAMS):
             results[f"cov_{param_i}{param_j}"] = out["cov"][:, i, j]
 
