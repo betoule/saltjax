@@ -47,7 +47,7 @@ Complete, executed notebooks. Download one (button at the top of each page) and 
 
       The ``vary=`` option: one :math:`t_0` fixed per grid node, all nodes of a
       supernova in a single batched call; why a redescending loss must not drive
-      the grid and the plain :math:`\chi^2` stays the criterion.
+      the grid, and how the robust objective reads in :math:`\chi^2` units.
 
 .. toctree::
    :hidden:
