@@ -41,6 +41,14 @@ Complete, executed notebooks. Download one (button at the top of each page) and 
       The ``loss=`` option (huber, cauchy, tukey...): outlier photometry points
       down-weighted by IRLS instead of dragging the :math:`\chi^2` fit.
 
+   .. grid-item-card:: :octicon:`graph;1.5em;sd-mr-1` Profile likelihood of maximum-light date
+      :link: tmax_profile
+      :link-type: doc
+
+      The ``vary=`` option: one :math:`t_0` fixed per grid node, all nodes of a
+      supernova in a single batched call, robust loss, reading the plain
+      :math:`\chi^2` profiles.
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -50,3 +58,4 @@ Complete, executed notebooks. Download one (button at the top of each page) and 
    timeseries
    speed
    robust_loss
+   tmax_profile
