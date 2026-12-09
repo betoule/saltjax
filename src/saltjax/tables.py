@@ -403,7 +403,14 @@ _CUSTOM_BANDPASSES = {}
 
 
 def _register_bandpasses(bandpasses):
-    """Register {band_key: instance} for _get_cached_tables_ to resolve."""
+    """Set {band_key: instance} for _get_cached_tables_ to resolve.
+
+    Replaces (not updates) the registry: the instances are only resolved by
+    the :func:`get_tables` call that registers them — a cache hit resolves
+    nothing, a miss resolves the keys of the same call — so this stays bounded
+    when a survey builds thousands of distinct effective bandpasses.
+    """
+    _CUSTOM_BANDPASSES.clear()
     _CUSTOM_BANDPASSES.update(bandpasses)
 
 

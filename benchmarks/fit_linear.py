@@ -13,6 +13,9 @@ Measured on 2026-12-07 (CPU, 100 targets x 40 points, megacam g/r/i, 4 batches,
 branch robust-loss versus its main@9c1ad6d base, 8 alternating rounds of 7
 cached runs): compile 3030 vs 3007 ms, cached fits 1116 +/- 24 vs 1127 +/- 15
 ms mean — no significant difference (~1% machine noise).
+Re-measured on 2026-12-09 after the `vary` and effective-bandpass changes and
+the audit cleanup, 2 alternating rounds each: compile 2215/2352 vs 2222/2173 ms,
+cached fits 839/837 vs 827/843 ms mean — no significant difference.
 """
 import argparse
 import time
