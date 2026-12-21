@@ -731,19 +731,20 @@ def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linea
 
     weight = get_loss(loss)
 
-    def sw_of(q):
+    def sw_residual_of(q):
+        residual = residual_of(q)
         if loss == "linear":
-            return jnp.ones_like(pt["flux"])
-        return jnp.sqrt(jax.lax.stop_gradient(weight(residual_of(q) / sigma, f_scale)))
+            return jnp.ones_like(residual), residual
+        sw = jnp.sqrt(jax.lax.stop_gradient(weight(residual / sigma, f_scale)))
+        return sw, sw * residual
 
     def obj(q):
-        rw = sw_of(q) * residual_of(q)
+        _, rw = sw_residual_of(q)
         return rw @ cinv(rw)
 
     def step(carry, _):
         q, damping, obj_ = carry
-        sw = sw_of(q)
-        residual_w = sw * residual_of(q)
+        sw, residual_w = sw_residual_of(q)
         J = sw[:, None] * jax.jacfwd(model_of)(q)            # (npoints, 4)
         CJ = cinv(J)
         A = J.T @ CJ
@@ -798,7 +799,7 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
         return theta0.at[free].set(q_ * scale)
 
     if modelcov:
-        def refit(carry, _):
+        def refit(carry):
             q, obj, cov_q, converged, nrefit_done = carry
             theta = jax.lax.stop_gradient(theta_of(q))
             cinv = get_cinv_pointwise(pt, model, theta, disjoint, nblocks)
@@ -810,12 +811,16 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
                                                                     niter_refit, loss, f_scale, sigma,
                                                                     base=theta0, free=free)
             moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
-            return (jnp.where(converged, q, q_new), jnp.where(converged, obj, obj_new),
-                    jnp.where(converged, cov_q, cov_new), converged | moved_little,
-                    nrefit_done + (~converged)), None
+            # `converged` is False on entry (the loop exits otherwise): the
+            # wheres of the scan version collapse to the new values
+            return q_new, obj_new, cov_new, moved_little, nrefit_done + 1
 
-        (q, obj, cov_q, converged, nrefit_done), _ = jax.lax.scan(
-            refit, (q, obj, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
+        # while_loop, not scan: once every target of the batch has converged,
+        # the remaining refits are skipped at runtime (under vmap a cond would
+        # run both branches). The carried values match the scan + where version.
+        q, obj, cov_q, converged, nrefit_done = jax.lax.while_loop(
+            lambda carry: ~carry[3] & (carry[4] < nrefit),
+            refit, (q, obj, cov_q, jnp.array(False), nrefit_done))
 
     out = dict(theta=theta_of(q),
                cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))]
@@ -868,15 +873,23 @@ def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
                               jnp.asarray(c_values if c_values is not None else (jnp.nan,)))
     dt0, color = dt0.ravel(), color.ravel()
 
+    # the per-trial model evaluation is latency-bound, not flop-bound: trials
+    # are evaluated in chunks of CHUNK vmapped together, then folded in order
+    # with the same strict < (which keeps the first minimum, as argmin does).
+    # Padding repeats the first trial so it never wins; the batched reductions
+    # can differ from the sequential scan in the last bits only.
+    CHUNK = 8
+    npad = (-dt0.shape[0]) % CHUNK
+    if npad:
+        dt0 = jnp.concatenate([dt0, jnp.repeat(dt0[:1], npad)])
+        color = jnp.concatenate([color, jnp.repeat(color[:1], npad)])
+    trials = jnp.stack([dt0, color], -1).reshape(-1, CHUNK, 2)
+
     def initial_one(packed_, theta_):
         weight = packed_["mask"] / packed_["err"] ** 2
 
-        # scan over the trials (not a vmap): the model gather would otherwise be
-        # materialized over (ntrials, ntargets, ...), tens of GB for the default
-        # 204-trial grid. The strict < keeps the first minimum, as argmin does.
-        def body(carry, inp):
-            best_theta, best_chi2 = carry
-            dt0_, color_ = inp
+        def one(inp):
+            dt0_, color_ = inp[0], inp[1]
             theta_trial = theta_.at[0].add(dt0_).at[1].set(1.).at[3].set(
                 jnp.where(jnp.isnan(color_), theta_[3], color_))
             model_flux = model(theta_trial, packed_)[0]      # for x0 = 1
@@ -885,11 +898,19 @@ def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
                           1e-15, None)
             theta_solved = theta_trial.at[1].set(x0)
             chi2 = jnp.sum(weight * (packed_["flux"] - x0 * model_flux) ** 2)
-            better = chi2 < best_chi2
-            return (jnp.where(better, theta_solved, best_theta), jnp.where(better, chi2, best_chi2)), None
+            return theta_solved, chi2
+
+        def body(carry, chunk):
+            best_theta, best_chi2 = carry
+            thetas, chi2s = jax.vmap(one)(chunk)
+            for k in range(CHUNK):
+                better = chi2s[k] < best_chi2
+                best_theta = jnp.where(better, thetas[k], best_theta)
+                best_chi2 = jnp.where(better, chi2s[k], best_chi2)
+            return (best_theta, best_chi2), None
 
         carry0 = (theta_.at[1].set(1.), jnp.inf)
-        (best_theta, _), _ = jax.lax.scan(body, carry0, (dt0, color))
+        (best_theta, _), _ = jax.lax.scan(body, carry0, trials)
         fixed = np.setdiff1d(np.arange(4), free_)
         return best_theta.at[fixed].set(theta_[fixed])
 
