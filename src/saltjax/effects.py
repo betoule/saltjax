@@ -8,7 +8,7 @@ Effects are given as in sncosmo (``effects``, ``effect_names``,
 An effect is a transmission T(wavelength) that multiplies the model flux in
 the observer frame ('obs') or in the rest frame ('rest'). saltjax folds it,
 exactly, into the band integrals of each target (see
-:func:`saltjax.data.band_integrals`).
+:func:`saltjax.data.build_point_data`).
 """
 
 import copy

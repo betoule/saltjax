@@ -1,32 +1,30 @@
 """Batched SALT2 / SALT3 fit of many lightcurves.
 
 :func:`fit_salt` is the SALT2 / SALT3 fitter called by :func:`saltjax.fit_lc`
-for a SALT source. Its steps are also available
-on their own, to check or reproduce a fit: :func:`select_fittable`,
-:func:`get_initial_theta`, :func:`get_bucket_length`, :func:`get_batches`,
-:func:`fit_batches`, :func:`get_results_table` and :func:`check_results`.
+for a SALT source, without any upstream table (the band integrals are built
+per point). Its steps are also available on their own, to check or reproduce
+a fit: :func:`select_fittable`, :func:`get_initial_theta`,
+:func:`get_bucket_length` and :func:`check_results`.
 """
 
 import warnings
 
 import numpy as np
 import pandas
+import sncosmo
 import jax
 import jax.numpy as jnp
 
-from .tables import get_salt_source, get_tables
-from .data import (LC_KEYS, FIT_KEYS, pack_lightcurves, get_time_key, check_magsys,
-                   get_target_position, select_covered_points, select_phase_range,
-                   get_lightcurve_arrays, get_redshift_tables, band_integrals)
-from .effects import get_effects
-from .model import phase_grids, bandflux, rvar_and_cdisp
-from .fitter import fit_batch, initial_batch, compile_all, get_compiled, enable_x64
+from .data import (build_point_data, get_time_key, check_magsys, get_target_position,
+                   select_phase_range, get_lightcurve_arrays)
+from .effects import get_effects, parameter_table, wave_limits
+from .fitter import (enable_x64, get_compiled, compile_all, get_static_model,
+                     make_pointwise_model, initial_pointwise, fit_pointwise_batch)
 from .robust import get_loss
 
 __all__ = ["fit_salt", "residual_weights",
            # steps of fit_salt
-           "select_fittable", "get_initial_theta", "get_bucket_length", "get_batches",
-           "fit_batches", "get_results_table", "check_results"]
+           "select_fittable", "get_initial_theta", "get_bucket_length", "check_results"]
 
 PARAMS = ["t0", "x0", "x1", "c"]
 LENGTH_BASE = 2      # growth factor of the lightcurve-length buckets
@@ -42,208 +40,80 @@ C_VALUES = (-0.2, 0., 0.2, 0.4)
 #                    #
 # ================== #
 def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
-             guess="data", source="salt2", version=None, modeldir=None,
-             effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
-             c_max=1.5, dz=2.5e-4, batch_points=2048, minsnr=5., nrefit=10,
-             loss="linear", f_scale=1.0, vary=None, bandpasses=None,
-             time_key=None, progress_bar=False, verbose=False):
-    """Fit a SALT model on many lightcurves at once, reproducing ``sncosmo.fit_lc``.
+                     guess="data", source="salt2", version=None, modeldir=None,
+                     effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
+                     c_max=1.5, spacing=5., batch_points=2048, minsnr=5., nrefit=10,
+                     loss="linear", f_scale=1.0, vary=None, bandpasses=None,
+                     time_key=None, progress_bar=False, verbose=False):
+    """Fit a SALT model on many lightcurves at once, without any upstream table.
 
-    This:
-
-    1. gets the (cached) model tables and packs the lightcurves
-       (:func:`saltjax.tables.get_tables`, :func:`saltjax.data.pack_lightcurves`),
-    2. selects the targets that can be fitted (:func:`select_fittable`),
-    3. gets the starting point of each target (:func:`get_initial_theta`),
-    4. groups the targets in batches of fixed shapes (:func:`get_batches`),
-    5. compiles and runs the fit of each batch (:func:`fit_batches`),
-    6. gathers the results in a table (:func:`get_results_table`) and warns
-       about invalid or non-converged fits (:func:`check_results`).
-
-    Same model, same chi2 and same model-covariance procedure as
-    ``sncosmo.fit_lc``; parameters (t0, x0, x1, c) are not bounded, and the
-    redshift and the parameters of the effects (e.g. dust) are fixed.
-
-    Targets are grouped by number of lightcurve points (padded to 16, 32, 64,
-    ... points) and fitted by batches whose shape only depends on that number.
-    The model tables are cached per (bands, redshift range rounded to 0.01),
-    and the compiled fit is reused by any later call using the same tables.
-    The first call of a session includes a few seconds of tabulation and
-    (parallel) compilation; such later calls do not. The band fluxes of each
-    target, with its effects (e.g. Milky Way and host dust), are integrated
-    exactly at each call. Prefer one call over many small ones.
+    Reproduces ``sncosmo.fit_lc``, designed for surveys where each SN has its
+    own effective bandpasses: nothing is tabulated per band or per redshift --
+    the band integrals are built per point
+    (:func:`saltjax.data.build_point_data`) -- and the compiled kernel only
+    depends on the source and on the batch shapes.
 
     Parameters
     ----------
     data : pandas.DataFrame
-        Lightcurves, with a (target, observation) multi-index and columns
-        time (see `time_key`), 'band', 'flux', 'fluxerr', 'zp' and optionally
-        'zpsys' (only 'ab' is supported).
-
+        Lightcurves, as in :func:`saltjax.fit_salt`.
     targets : pandas.DataFrame
-        Targets, indexed as the first level of `data`, with a 'z' column; a
-        't0' column if `phase_range` is given; 't0', 'x1' and 'c' columns if
-        ``guess='truth'``; and the parameters of the effects: columns
-        ``{name}{param}`` (e.g. 'mwebv', 'hostebv', 'hostr_v'), see `effects`.
-
+        Targets, as in :func:`saltjax.fit_salt`.
     indexes : list or None, optional
-        Targets to fit. If None, all the targets with data. The default is None.
-
+        Targets to fit. If None, all those with data. The default is None.
     modelcov : bool, optional
-        Include the SALT model covariance in the chi2, as in
-        ``sncosmo.fit_lc(..., modelcov=True)``. The default is True.
-
+        Include the model covariance. The default is True.
     phase_range : list or None, optional
-        Rest-frame phase range (relative to the targets' t0) of the data used.
-        The default is [-10, 40].
-
+        Rest-frame phase range of the data used. The default is [-10, 40].
     guess : {'data', 'truth'}, optional
-        Initial guess. 'data': x1 = 0 and the (t0, c) with the lowest chi2 on a
-        grid (t0 within +-25 days of the highest S/N point in 1-day steps, c in
-        {-0.2, 0, 0.2, 0.4}); 'truth': the targets' t0, x1 and c. In both cases
-        x0 is solved linearly. The default is 'data'.
-
-    source : str or sncosmo.SALT2Source or sncosmo.SALT3Source, optional
-        SALT model: the name of any SALT2 or SALT3 source registered in
-        sncosmo (e.g. 'salt2', 'salt2-extended', 'salt2-h17', 'salt3',
-        'salt3-nir'), or an instance (see `modeldir`). The default is 'salt2'.
-
-    version : str or None, optional
-        Version of the source, if given by name. The default is None (latest).
-
-    modeldir : str or None, optional
-        Directory of the source files (with sncosmo's default file names).
-        If None, it is found from the sncosmo registry, so it is required for
-        a source instance that is not registered in sncosmo (e.g.
-        ``sncosmo.SALT3Source(modeldir=...)``). The default is None.
-
-    effects : list of sncosmo.PropagationEffect or None, optional
-        Propagation effects, as in ``sncosmo.Model``: any sncosmo dust
-        (``CCM89Dust``, ``OD94Dust``, ``F99Dust``) or any other effect that
-        is a deterministic transmission in wavelength. The parameter ``p`` of
-        the effect named ``name`` is read per target from the column
-        ``f"{name}{p}"`` of `targets` (e.g. 'hostebv', 'hostr_v'), or else
-        taken from the effect instance. If None, Milky Way CCM89 dust from
-        `mwebv_key` and `mw_r_v`. The default is None.
-
-    effect_names : list of str or None, optional
-        Names of the effects (required with `effects`), e.g. ['mw', 'host'].
-        The default is None.
-
-    effect_frames : list of str or None, optional
-        Frames of the effects (required with `effects`): 'obs' (e.g. Milky
-        Way dust) or 'rest' (e.g. host dust). The default is None.
-
-    mwebv_key : str or None, optional
-        Only if `effects` is None: column of `targets` with the Milky Way
-        E(B-V) (``sncosmo.CCM89Dust`` in the observer frame, named 'mw'). If
-        None or absent, no effect. The default is 'mwebv'.
-
-    mw_r_v : float, optional
-        Only if `effects` is None: R_V of the Milky Way dust. The default is 3.1.
-
+        Initial guess. The default is 'data'.
+    source, version, modeldir : optional
+        The SALT source, as in :func:`saltjax.fit_salt`. The default is 'salt2'.
+    effects, effect_names, effect_frames : list or None, optional
+        Propagation effects, as in :func:`saltjax.fit_salt`. The default is None.
+    mwebv_key, mw_r_v : optional
+        Milky Way dust defaults, as in :func:`saltjax.fit_salt`. The default
+        is 'mwebv', 3.1.
     c_max : float, optional
-        Largest absolute color for which the model is exact; a warning is
-        issued if a fit goes beyond. The default is 1.5.
-
-    dz : float, optional
-        Redshift step of the model tables. The default is 2.5e-4.
-
+        Largest absolute SALT color for which the model is exact. The default is 1.5.
+    spacing : float, optional
+        Wavelength step of the band integrations [A]. The default is 5.
     batch_points : int, optional
-        Number of lightcurve points fitted together: targets with at most L
-        points are fitted by batches of ``max(1, batch_points // L)``.
-        The default is 2048.
-
+        Number of lightcurve points fitted together. The default is 2048.
     minsnr : float, optional
-        Targets without any point with flux/fluxerr >= `minsnr` are not
-        fitted. The default is 5.
-
+        Minimum S/N of the best point. The default is 5.
     nrefit : int, optional
         Maximum number of refits with model covariance. The default is 10.
-
     loss : str, optional
-        Robust loss: 'linear' (the default) fits the chi2, as ``sncosmo.fit_lc``;
-        'huber', 'soft_l1', 'cauchy' or 'tukey' down-weight the points whose
-        standardised residual exceeds the tuning scale (see
-        :mod:`saltjax.robust`). Useful with outliers / bad photometry points.
-        The reported parameter errors remain ``2 x inv(Hessian)`` of the
-        (weighted) objective: approximate with a robust loss.
-
+        Robust loss. The default is 'linear'.
     f_scale : float, optional
-        Tuning scale of `loss`, in units of the point standard deviation
-        (sigma). The default is 1.0 (standard tuning of each loss).
-
+        Tuning scale of `loss`. The default is 1.0.
     vary : list of str or None, optional
-        Parameters to fit, as in ``sncosmo.fit_lc(data, model, vary)``: a
-        subset of ['t0', 'x0', 'x1', 'c']. The others stay FIXED at the value
-        of their column in `targets` (that column is required, e.g. 't0' to
-        fit a grid node at fixed t0). If None, all four are fitted. The
-        initial guess scan only scans the fitted parameters. The fixed
-        parameters come back in the results with their fixed value and a
-        zero error/covariance. The default is None.
-
+        Parameters to fit, as in ``sncosmo.fit_lc``. The default is None (all).
     bandpasses : dict or None, optional
-        Effective bandpasses, ``{label: sncosmo.Bandpass}``, replacing the
-        sncosmo-registered bandpasses of the labels in the 'band' column of
-        `data` (e.g. bandpasses built from a survey filterlib, position- or
-        CCD-dependent). Each instance must carry the label as its ``name``.
-        The tables are cached per transmission, so identical effective
-        bandpasses share them. If None, the registered bandpasses are used.
-        The default is None.
-
+        ``{label: sncosmo.Bandpass}`` effective bandpasses (e.g. per-SN), as
+        in :func:`saltjax.fit_salt`. The default is None (registered bands).
     time_key : str or None, optional
-        Time column of the lightcurves (None: 'time', 'mjd' or 'jd').
-        The default is None.
-
+        Time column of the lightcurves. The default is None.
     progress_bar : bool, optional
-        Display a progress bar (requires tqdm). Targets are fitted by batches,
-        so it advances one batch at a time. The default is False.
-
+        Display a progress bar (requires tqdm). The default is False.
     verbose : bool, optional
         Print progress information. The default is False.
 
     Returns
     -------
     pandas.DataFrame
-        One row per fitted target: ``z``, ``t0``, ``x0``, ``x1``, ``c``, their
-        ``_err``, ``cov_{p}{q}``, the fixed parameters of the effects
-        (``{name}{param}``, e.g. ``mwebv`` and ``mwr_v``), ``chi2``, ``ndof``,
-        ``converged``, ``nrefit`` and ``valid`` (False if the covariance is
-        not positive: errors are then NaN).
-
-    See Also
-    --------
-    select_fittable, get_initial_theta, get_batches, fit_batches, get_results_table :
-        The steps of the fit, which can be called on their own.
-
-    Notes
-    -----
-    As ``sncosmo.fit_lc``, points whose band is out of the model wavelength
-    range are dropped (with a warning). Targets without any point with S/N >=
-    `minsnr`, or with no more points than parameters, are not fitted.
+        One row per fitted target, as :func:`saltjax.fit_salt`.
 
     Raises
     ------
-    NotImplementedError
-        If the source is not a SALT2 or SALT3 source, a magnitude system other
-        than 'ab' is used, or an effect is not supported ('free' frame, random
-        scattering effects).
-
     ValueError
-        If `guess` is not 'data' or 'truth', or the effects are inconsistent.
-
-    Warns
-    -----
-    UserWarning
-        If points are dropped (band out of the model range), targets are not
-        fitted, fits have an invalid covariance or ``|c| > c_max``, or did not
-        converge.
+        If `guess` is not 'data' or 'truth', or the options are inconsistent.
     """
     if guess not in ("data", "truth"):
         raise ValueError(f"guess must be 'data' or 'truth', not {guess!r}")
-    get_loss(loss)    # raise ValueError now, before the tabulation and the compilation
+    get_loss(loss)
 
-    # which parameters are fitted (static: it shapes the compiled fit)
     if vary is None:
         free = tuple(range(len(PARAMS)))
     else:
@@ -261,43 +131,119 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         indexes = data.index.get_level_values(0).unique()
     indexes = list(indexes)
 
-    # Model tables (cached)
-    src = get_salt_source(source, version)
+    static = get_static_model(source, version, modeldir, c_max, spacing)
     truth = targets.loc[indexes]
-    bands = sorted(data.loc[indexes]["band"].unique())
+    z = truth["z"].to_numpy(float)
+    labels = sorted(data.loc[indexes]["band"].unique())
     if bandpasses is not None:
-        missing = [b for b in bands if b not in bandpasses]
+        missing = [b for b in labels if b not in bandpasses]
         if missing:
             raise ValueError(f"bandpasses must provide an instance for every band in the data: {missing}")
-        wrong = [b for b in bands if bandpasses[b].name != b]
+        wrong = [b for b in labels if bandpasses[b].name != b]
         if wrong:
-            raise ValueError(f"bandpasses: the name of each instance must match its label in the data: {wrong}")
-        bands = [bandpasses[b] for b in bands]
-    tables = get_tables(bands, src, truth["z"].min(), truth["z"].max(), c_max=c_max, dz=dz,
-                        modeldir=modeldir)
-    grid, nbands = phase_grids(tables), len(tables["bands"])
-    if verbose:
-        print(f"tables: {len(tables['zgrid'])} redshifts, {tables['nc']} color terms")
+            raise ValueError(f"bandpasses: the name of each instance must match its label: {wrong}")
 
     with enable_x64(True):
-        # Data
-        packed = pack_lightcurves(data, targets, tables, indexes=indexes, phase_range=phase_range,
-                                  effects=effects, effect_names=effect_names,
-                                  effect_frames=effect_frames, mwebv_key=mwebv_key,
-                                  mw_r_v=mw_r_v, time_key=time_key)
-        fittable = select_fittable(packed, minsnr=minsnr)
+        # Data: selected points
+        data = data.loc[indexes]
+        time_key = get_time_key(data, time_key)
+        check_magsys(data)
+        position = get_target_position(data, indexes)
+        effects = get_effects(truth, effects, effect_names, effect_frames,
+                              mwebv_key=mwebv_key, mw_r_v=mw_r_v)
 
-        # Fit, by batches
-        theta_in, scan = get_initial_theta(packed, truth, guess=guess, free=free)
-        batches = get_batches(packed, theta_in, fittable, batch_points=batch_points)
-        out = fit_batches(batches, grid, nbands, scan=scan, modelcov=modelcov, nrefit=nrefit,
-                          progress_bar=progress_bar, verbose=verbose, loss=loss, f_scale=f_scale,
-                          free=free)
+        band_range = np.array([[bp_.minwave(), bp_.maxwave()]
+                               for bp_ in (sncosmo.get_bandpass(b) if bandpasses is None else bandpasses[b]
+                                           for b in data["band"])])
+        wmin, wmax = static["wave_range"]
+        eff_min, eff_max = wave_limits(effects, z)
+        zpoint = z[position]
+        covered = ((band_range[:, 0] >= np.maximum(wmin * (1 + zpoint), eff_min[position])) &
+                   (band_range[:, 1] <= np.minimum(wmax * (1 + zpoint), eff_max[position])))
+        if not np.all(covered):
+            dropped = ", ".join(sorted(data["band"][~covered].unique()))
+            warnings.warn(f"{np.sum(~covered)} points dropped: band out of the model wavelength range "
+                          f"({dropped})")
+            data, position = data[covered], position[covered]
+        if phase_range is not None:
+            data, position = select_phase_range(data, position, truth["t0"].to_numpy(float),
+                                                z, phase_range, time_key)
+
+        # lightcurves of all targets: fittability and initial guess
+        packed_lc = get_lightcurve_arrays(data, position, len(indexes), labels, time_key=time_key)
+        fittable = select_fittable(packed_lc, minsnr=minsnr)
+        theta_in, scan = get_initial_theta(packed_lc, truth, guess=guess, free=free)
+
+        # batches: targets bucketed by number of points. No row padding: the
+        # compiled kernel of a batch size is reused across calls, and padding
+        # single-target calls (profile scans) up to a full batch would multiply
+        # the work per iteration by the batch size.
+        npoints_t = packed_lc["mask"].sum(1).astype(int)
+        length = np.array([get_bucket_length(n_) for n_ in npoints_t])
+        batches = []
+        for length_ in np.unique(length[fittable]):
+            members = np.flatnonzero(fittable & (length == length_))
+            nbatch = max(1, int(batch_points) // int(length_))
+            for start in range(0, len(members), nbatch):
+                batches.append((int(length_), members[start:start + nbatch]))
+
+        # per batch: the pointwise data (numpy, no cache), then compile and fit
+        prepared = []
+        for length_, sel in batches:
+            row_of = np.full(len(indexes), -1)
+            row_of[sel] = np.arange(len(sel))
+            pts = np.flatnonzero(row_of[position] >= 0)
+            eff_batch = [effect_ | dict(params={name_: values_[sel] for name_, values_ in effect_["params"].items()})
+                         for effect_ in effects]
+            pd = build_point_data(data.iloc[pts], row_of[position[pts]], z[sel], labels, bandpasses,
+                                  static, eff_batch, time_key=time_key, pad_to=length_)
+            theta_batch = jnp.asarray(theta_in[sel])
+            packed = {key_: jnp.asarray(value_) for key_, value_ in pd.items()
+                      if key_ not in ("nnodes", "nnodes0", "nc", "disjoint", "nbands")}
+            prepared.append((length_, sel, theta_batch, packed, pd))
+
+        pbar = None
+        if progress_bar:
+            from tqdm.auto import tqdm
+            pbar = tqdm(total=len(batches), unit="batch")
+            pbar.set_description("compiling")
+
+        tasks = []
+        for length_, sel, theta_batch, packed, pd in prepared:
+            init_static = dict(smodel=static["key"], nnodes=pd["nnodes"], nnodes0=pd["nnodes0"], nc=pd["nc"],
+                               t0_offsets=tuple(scan["t0_offsets"]),
+                               c_values=tuple(scan["c_values"]) if "c_values" in scan else None,
+                               free=free)
+            fit_static = dict(smodel=static["key"], nnodes=pd["nnodes"], nnodes0=pd["nnodes0"], nc=pd["nc"],
+                              disjoint=pd["disjoint"], nblocks=pd["nbands"], modelcov=modelcov, nrefit=nrefit,
+                              loss=loss, f_scale=f_scale, free=free)
+            tasks.append((initial_pointwise, (theta_batch, packed), init_static))
+            tasks.append((fit_pointwise_batch, (theta_batch, packed), fit_static))
+            if verbose:
+                print(f"batch: {len(sel)} targets with <= {length_} points, "
+                      f"nc={pd['nc']}, nnodes={pd['nnodes']}/{pd['nnodes0']}, disjoint={pd['disjoint']}")
+        compile_all(tasks)
+        if pbar is not None:
+            pbar.set_description("fitting")
+
+        out = {}
+        for (length_, sel, theta_batch, packed, pd), init_task, fit_task in zip(prepared, tasks[::2], tasks[1::2]):
+            theta0 = get_compiled(initial_pointwise, init_task[1], init_task[2])(theta_batch, packed)
+            result = get_compiled(fit_pointwise_batch, fit_task[1], fit_task[2])(theta0, packed)
+            result = {key_: np.asarray(value_)[:len(sel)] for key_, value_ in jax.block_until_ready(result).items()}
+            for key_, value_ in result.items():
+                out.setdefault(key_, []).append(value_)
+            out.setdefault("pos", []).append(sel)
+            if pbar is not None:
+                pbar.update(1)
+
+        if pbar is not None:
+            pbar.close()
 
     if not out:
         return pandas.DataFrame(columns=PARAMS)
 
-    results = get_results_table(out, packed, indexes, index_name=targets.index.name, free=free)
+    results = _get_results_(out, z, parameter_table(effects, index=truth.index), indexes, free=free)
     check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit)
     return results
 
@@ -305,7 +251,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
 def residual_weights(data, results, targets, source="salt2", version=None, modeldir=None,
                      modelcov=True, phase_range=[-10, 40],
                      effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv",
-                     mw_r_v=3.1, c_max=1.5, dz=2.5e-4, loss="tukey", f_scale=1.0,
+                     mw_r_v=3.1, c_max=1.5, spacing=5., loss="tukey", f_scale=1.0,
                      bandpasses=None, time_key=None):
     """Standardised residuals and IRLS weights of each point at the fitted parameters.
 
@@ -314,7 +260,6 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
     for every point of the fitted targets, the standardised residual
 
     .. math::  z = (flux - model) / \\\\sqrt{fluxerr^2 + model^2 \\\\cdot rvar}
-
     (`rvar`: the model relative variance when `modelcov`, as in the fit) and
     the weight ``w = rho(z) / z^2`` of `loss` (see :mod:`saltjax.robust`) — the
     weights the last iteration of the fit used, which flag the outlier / bad
@@ -322,7 +267,7 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
     outside `phase_range`) get NaN.
 
     Give the same source and data options (`modelcov`, `phase_range`, effects,
-    `c_max`, `dz`, `time_key`) as the fit.
+    `c_max`, `spacing`, `time_key`) as the fit.
 
     Parameters
     ----------
@@ -356,16 +301,21 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
         The effects of the fit (see :func:`fit_salt`).
 
     c_max : float, optional
-        Largest absolute colour of the tables, as in the fit. The default is 1.5.
+        Largest absolute colour for which the model is exact, as in the fit.
+        The default is 1.5.
 
-    dz : float, optional
-        Redshift step of the tables, as in the fit. The default is 2.5e-4.
+    spacing : float, optional
+        Wavelength step of the band integrations [A]. The default is 5.
 
     loss : str, optional
         Robust loss whose weight to return. The default is 'tukey'.
 
     f_scale : float, optional
         Tuning scale of `loss`, in units of sigma. The default is 1.0.
+
+    bandpasses : dict or None, optional
+        ``{label: sncosmo.Bandpass}`` effective bandpasses, as in :func:`fit_salt`.
+        The default is None (registered bands).
 
     time_key : str or None, optional
         Time column of the lightcurves. The default is None.
@@ -399,49 +349,49 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
     """
     weight = get_loss(loss)
     indexes = list(results.index)
+    static = get_static_model(source, version, modeldir, c_max, spacing)
 
-    src = get_salt_source(source, version)
     truth = targets.loc[indexes]
-    bands = sorted(data.loc[indexes]["band"].unique())
-    if bandpasses is not None:
-        bands = [bandpasses[b] for b in bands]
-    tables = get_tables(bands, src, truth["z"].min(), truth["z"].max(), c_max=c_max, dz=dz,
-                        modeldir=modeldir)
-    grid = phase_grids(tables)
+    z = truth["z"].to_numpy(float)
+    labels = sorted(data.loc[indexes]["band"].unique())
 
     with enable_x64(True):
-        # the points used by the fit: same selection as pack_lightcurves, tracking the rows
-        z_ = truth["z"].to_numpy(float)
-        eff = get_effects(truth, effects, effect_names, effect_frames,
-                          mwebv_key=mwebv_key, mw_r_v=mw_r_v)
+        # the points used by the fit: the same selection as fit_salt, tracking the rows
         points = data.loc[indexes]
         time_key_ = get_time_key(points, time_key)
         check_magsys(points)
         index = points.index
         position = get_target_position(points, indexes)
-        points, position = select_covered_points(points, position, tables, z_, eff)
+        eff = get_effects(truth, effects, effect_names, effect_frames,
+                          mwebv_key=mwebv_key, mw_r_v=mw_r_v)
+        band_range = np.array([[bp_.minwave(), bp_.maxwave()]
+                               for bp_ in (sncosmo.get_bandpass(b) if bandpasses is None
+                                           else bandpasses[b] for b in points["band"])])
+        wmin, wmax = static["wave_range"]
+        eff_min, eff_max = wave_limits(eff, z)
+        zpoint = z[position]
+        covered = ((band_range[:, 0] >= np.maximum(wmin * (1 + zpoint), eff_min[position])) &
+                   (band_range[:, 1] <= np.minimum(wmax * (1 + zpoint), eff_max[position])))
+        points, position = points[covered], position[covered]
         if phase_range is not None:
             points, position = select_phase_range(points, position, truth["t0"].to_numpy(float),
-                                                  z_, phase_range, time_key)
+                                                  z, phase_range, time_key)
 
-        packed = get_lightcurve_arrays(points, position, len(indexes), tables["bands"],
-                                       time_key=time_key_, pad_to=16)
-        K, Ke, CLb = band_integrals(tables, z_, eff)
-        packed = packed | get_redshift_tables(tables, z_) | dict(K=K, Ke=Ke, CLb=CLb, z=z_)
-
+        pd = build_point_data(points, position, z, labels, bandpasses, static, eff,
+                              time_key=time_key_, pad_to=16)
+        model = make_pointwise_model(static, pd["nnodes"], pd["nnodes0"], pd["nc"])
         theta = jnp.asarray(results.loc[indexes, PARAMS].to_numpy(float))
+        packed = {key_: pd[key_] for key_ in pd
+                  if key_ not in ("nnodes", "nnodes0", "nc", "disjoint", "nbands")}
 
-        def one(theta_, packed_):
-            flux = bandflux(theta_, packed_, grid) * packed_["mask"]
-            if modelcov:
-                rvar, _ = rvar_and_cdisp(theta_, packed_, grid)
-                sigma = jnp.sqrt(packed_["err"] ** 2 + flux ** 2 * rvar)
-            else:
-                sigma = packed_["err"]
-            z_of_point = (packed_["flux"] * packed_["mask"] - flux) / sigma
+        def one(theta_, pt_):
+            flux, rvar, _ = model(theta_, pt_)
+            flux = flux * pt_["mask"]
+            sigma = jnp.sqrt(pt_["err"] ** 2 + flux ** 2 * rvar) if modelcov else pt_["err"]
+            z_of_point = (pt_["flux"] * pt_["mask"] - flux) / sigma
             return z_of_point, weight(z_of_point, f_scale)
 
-        z_grid, w_grid = jnp.asarray(jax.vmap(one)(theta, {key_: packed[key_] for key_ in FIT_KEYS}))
+        z_grid, w_grid = jnp.asarray(jax.vmap(one)(theta, packed))
 
         # (target, slot) values back to the row order of the points (position is sorted by target)
         starts = np.r_[0, np.cumsum(np.bincount(position, minlength=len(indexes)))][:-1]
@@ -469,7 +419,7 @@ def select_fittable(packed, minsnr=5.):
     Parameters
     ----------
     packed : dict
-        Output of :func:`saltjax.data.pack_lightcurves`.
+        Output of :func:`saltjax.data.get_lightcurve_arrays`.
 
     minsnr : float, optional
         Minimum S/N of the best point. The default is 5.
@@ -499,13 +449,13 @@ def select_fittable(packed, minsnr=5.):
 def get_initial_theta(packed, truth, guess="data", free=None):
     """Get the starting (t0, x0, x1, c) of each target, and the scan of the initial guess.
 
-    The returned values are refined by :func:`saltjax.fitter.initial_batch`,
+    The returned values are refined by :func:`saltjax.fitter.initial_pointwise`,
     which scans t0 (and c) and solves x0 linearly.
 
     Parameters
     ----------
     packed : dict
-        Output of :func:`saltjax.data.pack_lightcurves`.
+        Output of :func:`saltjax.data.get_lightcurve_arrays`.
 
     truth : pandas.DataFrame
         Targets (same order as `packed`), with 't0', 'x1' and 'c' columns if
@@ -518,7 +468,7 @@ def get_initial_theta(packed, truth, guess="data", free=None):
 
     free : tuple of int or None, optional
         Indices of the fitted parameters in (t0, x0, x1, c) (see
-        :func:`saltjax.fitter.fit_one`). The fixed parameters take their
+        :func:`saltjax.fitter.fit_one_pointwise`). The fixed parameters take their
         value from the corresponding `truth` column (required), and the
         guess scan does not scan them. If None, all four. The default is
         None.
@@ -530,7 +480,7 @@ def get_initial_theta(packed, truth, guess="data", free=None):
 
     scan : dict
         Scan of the initial guess: ``t0_offsets`` and ``c_values`` (keyword
-        arguments of :func:`saltjax.fitter.initial_batch`).
+        arguments of :func:`saltjax.fitter.initial_pointwise`).
 
     Raises
     ------
@@ -594,204 +544,13 @@ def get_bucket_length(npoints, base=LENGTH_BASE, minimum=LENGTH_MIN):
     return length
 
 
-def get_batches(packed, theta_in, fittable, batch_points=2048):
-    """Group the targets in batches of fixed shapes.
-
-    Targets are bucketed by number of points (:func:`get_bucket_length`);
-    a bucket of length L is cut into batches of ``max(1, batch_points // L)``
-    targets, the last one being padded (repeating its first target). The
-    batch shapes thus only depend on the bucket, so that compiled functions
-    are reused by any later call.
-
-    Parameters
-    ----------
-    packed : dict
-        Output of :func:`saltjax.data.pack_lightcurves`.
-
-    theta_in : numpy.ndarray
-        (ntargets, 4) starting parameters (see :func:`get_initial_theta`).
-
-    fittable : numpy.ndarray
-        (ntargets,) True for the targets to fit (see :func:`select_fittable`).
-
-    batch_points : int, optional
-        Number of lightcurve points fitted together. The default is 2048.
-
-    Returns
-    -------
-    list of tuple
-        One ``(length, sel, packed_batch, theta_batch)`` per batch: the bucket
-        length, the rows of the (non-padding) targets, their packed arrays
-        (jax, cut to `length` points) and starting parameters (jax).
-    """
-    npoints = packed["mask"].sum(1).astype(int)
-    length = np.array([get_bucket_length(n_) for n_ in npoints])
-
-    batches = []
-    for length_ in np.unique(length[fittable]):
-        members = np.flatnonzero(fittable & (length == length_))
-        nbatch = max(1, int(batch_points) // int(length_))         # targets per batch
-        for start in range(0, len(members), nbatch):
-            sel = members[start:start + nbatch]
-            padded = np.r_[sel, np.repeat(sel[:1], nbatch - len(sel))]   # fixed batch size
-            packed_batch = {key_: jnp.asarray(packed[key_][padded][:, :length_] if key_ in LC_KEYS
-                                              else packed[key_][padded])
-                            for key_ in FIT_KEYS}
-            batches.append((length_, sel, packed_batch, jnp.asarray(theta_in[padded])))
-
-    return batches
-
-
-def fit_batches(batches, grid, nbands, scan, modelcov=True, nrefit=10, progress_bar=False, verbose=False,
-                loss="linear", f_scale=1.0, free=None):
-    """Compile (in parallel, once per shape) and run the fit of each batch.
-
-    Parameters
-    ----------
-    batches : list of tuple
-        Output of :func:`get_batches`.
-
-    grid : tuple
-        Output of :func:`saltjax.model.phase_grids`.
-
-    nbands : int
-        Number of bands of the tables.
-
-    scan : dict
-        Scan of the initial guess (see :func:`get_initial_theta`).
-
-    modelcov : bool, optional
-        Include the model covariance. The default is True.
-
-    nrefit : int, optional
-        Maximum number of refits with model covariance. The default is 10.
-
-    progress_bar : bool, optional
-        Display a progress bar (requires tqdm). The default is False.
-
-    verbose : bool, optional
-        Print progress information. The default is False.
-
-    loss, f_scale : optional
-        Robust loss and its tuning scale (see :func:`saltjax.fitter.levenberg_marquardt`).
-
-    free : tuple of int or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c) (see
-        :func:`saltjax.fitter.fit_one`). If None, all four. The default is None.
-
-    Returns
-    -------
-    dict
-        Concatenated outputs of :func:`saltjax.fitter.fit_batch` (theta, cov,
-        chi2, ndof, converged, nrefit, and robust_loss with a robust loss) and
-        'pos', the row of each fitted target in the packed arrays. Empty if
-        there is no batch.
-    """
-    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
-    init_static = dict(grid=grid, free=free, **scan)
-    fit_static = dict(grid=grid, nbands=nbands, modelcov=modelcov, nrefit=nrefit,
-                      loss=loss, f_scale=f_scale, free=free)
-
-    pbar = None
-    if progress_bar:
-        from tqdm.auto import tqdm
-        pbar = tqdm(total=int(sum(len(batch_[1]) for batch_ in batches)), unit="SN")
-        pbar.set_description("compiling")
-
-    # compile every needed shape first, in parallel
-    compile_all([(initial_batch, (packed_, theta_), init_static) for _, _, packed_, theta_ in batches] +
-                [(fit_batch, (theta_, packed_), fit_static) for _, _, packed_, theta_ in batches])
-    if pbar is not None:
-        pbar.set_description("fitting")
-
-    out = {}
-    for length_, sel_, packed_, theta_ in batches:
-        theta0 = get_compiled(initial_batch, (packed_, theta_), init_static)(packed_, theta_)
-        result = get_compiled(fit_batch, (theta0, packed_), fit_static)(theta0, packed_)
-        # drop the padding targets
-        result = {key_: np.asarray(value_)[:len(sel_)] for key_, value_ in jax.block_until_ready(result).items()}
-        for key_, value_ in result.items():
-            out.setdefault(key_, []).append(value_)
-        out.setdefault("pos", []).append(sel_)
-
-        if pbar is not None:
-            pbar.update(len(sel_))
-        if verbose:
-            print(f"fitted {len(sel_)} targets with <= {length_} points")
-
-    if pbar is not None:
-        pbar.close()
-
-    return {key_: np.concatenate(values_) for key_, values_ in out.items()}
-
-
-def get_results_table(out, packed, indexes, index_name=None, free=None):
-    """Gather the fit outputs in a table, one row per fitted target.
-
-    Parameters
-    ----------
-    out : dict
-        Output of :func:`fit_batches`.
-
-    packed : dict
-        Output of :func:`saltjax.data.pack_lightcurves`.
-
-    indexes : list
-        Packed targets (rows of `packed`).
-
-    index_name : str or None, optional
-        Name of the index of the table. The default is None.
-
-    free : tuple of int or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c): only their
-        variances enter the `valid` flag; the fixed parameters get a zero
-        error. If None, all four. The default is None.
-
-    Returns
-    -------
-    pandas.DataFrame
-        See :func:`fit_salt`. Rows follow the order of `indexes`.
-    """
-    out = dict(out)
-    pos = out.pop("pos")
-    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
-    results = pandas.DataFrame(out["theta"], columns=PARAMS, index=np.asarray(indexes)[pos])
-
-    # errors and covariance; valid: finite covariance with positive variances
-    # for the fitted parameters (fixed parameters have zero covariance)
-    variances = np.diagonal(out["cov"], axis1=1, axis2=2)
-    valid = np.all(np.isfinite(out["cov"]), axis=(1, 2)) & np.all(variances[:, list(free)] > 0, axis=1)
-    for i, param_i in enumerate(PARAMS):
-        if i in free:
-            results[f"{param_i}_err"] = np.sqrt(np.where(variances[:, i] > 0, variances[:, i], np.nan))
-        else:
-            results[f"{param_i}_err"] = 0.0
-        for j, param_j in enumerate(PARAMS):
-            results[f"cov_{param_i}{param_j}"] = out["cov"][:, i, j]
-
-    # fixed parameters
-    results["z"] = packed["z"][pos]
-    for col_ in packed["effects"]:
-        results[col_] = packed["effects"][col_].to_numpy()[pos]
-
-    for key_ in ("chi2", "ndof", "converged", "nrefit"):
-        results[key_] = out[key_]
-    if "robust_loss" in out:
-        results["robust_loss"] = out["robust_loss"]
-    results["valid"] = valid
-
-    results = results.iloc[np.argsort(pos)]      # back to the order of indexes
-    results.index.name = index_name
-    return results
-
-
 def check_results(results, c_max=1.5, modelcov=True, nrefit=10):
     """Warn about invalid, out-of-range or non-converged fits.
 
     Parameters
     ----------
     results : pandas.DataFrame
-        Output of :func:`get_results_table`.
+        Output of :func:`fit_salt`.
 
     c_max : float, optional
         Largest absolute color for which the model is exact. The default is 1.5.
@@ -816,3 +575,55 @@ def check_results(results, c_max=1.5, modelcov=True, nrefit=10):
                       "the model is not exact there, increase c_max.")
     if modelcov and not results["converged"].all():
         warnings.warn(f"{(~results['converged']).sum()} targets did not converge in {nrefit} refits")
+
+
+def _get_results_(out, z, effects_table, indexes, free=None):
+    """Gather the fit outputs in a table, one row per fitted target.
+
+    Parameters
+    ----------
+    out : dict
+        Concatenated outputs of :func:`saltjax.fitter.fit_pointwise_batch` (theta, cov, chi2,
+        ndof, converged, nrefit, and robust_loss with a robust loss) and
+        'pos', the rows of the fitted targets.
+    z : numpy.ndarray
+        (ntargets,) redshifts of all the targets.
+    effects_table : pandas.DataFrame
+        Parameters of the effects, one row per target (see
+        :func:`saltjax.effects.parameter_table`).
+    indexes : list
+        The fitted targets.
+    free : tuple of int or None, optional
+        Indices of the fitted parameters. The default is None (all four).
+
+    Returns
+    -------
+    pandas.DataFrame
+        As :func:`saltjax.fit_salt`.
+    """
+    out = dict(out)
+    pos = out.pop("pos")
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
+    results = pandas.DataFrame(np.concatenate(out["theta"]), columns=PARAMS,
+                               index=np.asarray(indexes)[np.concatenate(pos)])
+
+    cov = np.concatenate(out["cov"])
+    variances = np.diagonal(cov, axis1=1, axis2=2)
+    valid = np.all(np.isfinite(cov), axis=(1, 2)) & np.all(variances[:, list(free)] > 0, axis=1)
+    for i, param_i in enumerate(PARAMS):
+        results[f"{param_i}_err"] = (np.sqrt(np.where(variances[:, i] > 0, variances[:, i], np.nan))
+                                     if i in free else 0.0)
+        for j, param_j in enumerate(PARAMS):
+            results[f"cov_{param_i}{param_j}"] = cov[:, i, j]
+
+    results["z"] = np.asarray(z)[np.concatenate(pos)]
+    for col_ in effects_table.columns:
+        results[col_] = effects_table[col_].to_numpy()[np.concatenate(pos)]
+    for key_ in ("chi2", "ndof", "converged", "nrefit"):
+        results[key_] = np.concatenate(out[key_])
+    if "robust_loss" in out:
+        results["robust_loss"] = np.concatenate(out["robust_loss"])
+    results["valid"] = valid
+
+    order = np.argsort(np.concatenate(pos))
+    return results.iloc[order]

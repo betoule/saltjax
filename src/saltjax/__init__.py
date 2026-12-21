@@ -11,10 +11,10 @@ with any sncosmo dust (``effects``, ``effect_names``, ``effect_frames``), as in
 ``sncosmo.Model``.
 
 The building blocks are in the submodules: `saltjax.sources` (source families),
-`saltjax.tables` (SALT tables), `saltjax.effects` (dust), `saltjax.data` (packed
-lightcurves and band integrals), `saltjax.model` (SALT model in JAX),
-`saltjax.kernel` (interpolation kernel), `saltjax.fit` and `saltjax.fitter`
-(SALT fit) and `saltjax.timeseries` (time-series templates and their fit).
+`saltjax.effects` (dust), `saltjax.data` (per-point band integrals and packed
+lightcurves), `saltjax.fitter` (the compiled SALT engine), `saltjax.kernel`
+(interpolation kernel), `saltjax.fit` (the SALT fit) and `saltjax.timeseries`
+(time-series templates and their fit).
 """
 
 __version__ = "0.4.0"
@@ -23,5 +23,5 @@ __version__ = "0.4.0"
 from .sources import fit_lc # noqa: F401, E402
 from .fit import residual_weights # noqa: F401, E402
 
-# Submodules, e.g. saltjax.tables.build_tables
-from . import kernel, tables, effects, data, model, fitter, robust, timeseries, sources # noqa: F401, E402
+# Submodules, e.g. saltjax.fitter.get_static_model
+from . import kernel, effects, data, fitter, robust, timeseries, sources # noqa: F401, E402

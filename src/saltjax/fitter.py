@@ -1,14 +1,15 @@
 """Batched Levenberg-Marquardt SALT fit (compiled with JAX).
 
-- One target: :func:`get_cinv_operator` (inverse data + model covariance),
-  :func:`levenberg_marquardt` (minimisation) and :func:`fit_one` (first fit,
-  then refits with the model covariance, as ``sncosmo.fit_lc``).
-- Batches: :func:`initial_batch` (initial guess) and :func:`fit_batch`
-  (vectorised :func:`fit_one`), compiled by :func:`get_compiled` /
+- The pointwise engine: :func:`get_static_model` (SALT surfaces),
+  :func:`make_pointwise_model` (the compiled model), :func:`get_cinv_pointwise`
+  (inverse data + model covariance), :func:`levenberg_marquardt_pointwise`,
+  :func:`fit_one_pointwise`, :func:`initial_pointwise` and
+  :func:`fit_pointwise_batch`, compiled by :func:`get_compiled` /
   :func:`compile_all` and cached (see :func:`clear_cache`).
+- The SALT surfaces and sources: :func:`get_salt_source`, :func:`load_surfaces`
+  (see :class:`Surface`).
 """
 
-import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
@@ -22,14 +23,17 @@ import jax
 import jax.numpy as jnp
 
 from .kernel import kernel_weights
-from .model import bandflux, rvar_and_cdisp
 from .robust import get_loss
 
-__all__ = ["fit_batch", "initial_batch", "compile_all", "get_compiled", "enable_x64",
-           # one target
-           "get_cinv_operator", "levenberg_marquardt", "fit_one",
-           # cache
-           "clear_cache", "get_ncompiled"]
+__all__ = ["get_static_model", "make_pointwise_model", "get_cinv_pointwise",
+           # one batch
+           "levenberg_marquardt_pointwise", "fit_one_pointwise",
+           "initial_pointwise", "fit_pointwise_batch",
+           # compilation cache
+           "compile_all", "get_compiled", "enable_x64", "clear_cache", "get_ncompiled",
+           # SALT surfaces and sources
+           "Surface", "load_surfaces", "check_surface_grids",
+           "get_salt_source", "get_modeldir"]
 
 
 # file names of the surfaces (sncosmo defaults), per source type. SALT2 gives
@@ -326,28 +330,6 @@ def get_modeldir(source):
     return DATADIR.abspath(loader[1][0], isdir=True)
 
 
-def get_ncolor_terms(xmax, tol=1e-13):
-    """Get the number of terms of the exponential series so that the remainder < tol.
-
-    The color factor ``exp(x)`` with ``x = -0.4 ln10 c dCL`` is written as its
-    series; ``xmax`` is the largest ``|x|`` (see :func:`build_tables`).
-
-    Parameters
-    ----------
-    xmax : float
-        Largest absolute value of the exponent.
-
-    tol : float, optional
-        Tolerance on the first neglected term. The default is 1e-13.
-
-    Returns
-    -------
-    int
-        Number of terms.
-    """
-    return next(n for n in range(1, 200) if xmax ** n / math.factorial(n) < tol)
-
-
 def enable_x64(enabled=True):
     """Context manager to enable (or disable) 64-bit precision in JAX.
 
@@ -379,395 +361,6 @@ def enable_x64(enabled=True):
 
 # ================== #
 #                    #
-#   One target       #
-#                    #
-# ================== #
-def get_cinv_operator(packed, theta=None, grid=None, nbands=None):
-    """Get the operator v -> C^-1 v of the data covariance (+ model covariance).
-
-    Without `theta`: C = diag(fluxerr^2). With `theta`: C = diag(fluxerr^2) +
-    f f^T rcov(theta) = D + U U^T, with D diagonal and U (npoints, nbands)
-    holding cdisp_b * f on the points of band b, inverted exactly with the
-    Woodbury identity (the dense covariance is never built).
-
-    Parameters
-    ----------
-    packed : dict
-        Packed arrays of the target (see :func:`saltjax.data.pack_lightcurves`).
-
-    theta : jax.Array or None, optional
-        (t0, x0, x1, c) at which the model covariance is computed. If None,
-        no model covariance. The default is None.
-
-    grid : tuple or None, optional
-        Output of :func:`saltjax.model.phase_grids`. Required with `theta`.
-        The default is None.
-
-    nbands : int or None, optional
-        Number of bands of the tables. Required with `theta`. The default is None.
-
-    Returns
-    -------
-    callable
-        ``apply(v)``: C^-1 v, for v of shape (npoints,) or (npoints, k).
-        Masked (padded) points have C^-1 = 0.
-    """
-    mask = packed["mask"]
-    if theta is None:
-        dinv = mask / packed["err"] ** 2
-
-        def apply_diagonal(v):
-            return dinv.reshape(dinv.shape + (1,) * (v.ndim - 1)) * v
-        return apply_diagonal
-
-    # D: data variance + diagonal model variance; U: color dispersion (one column per band)
-    flux = bandflux(theta, packed, grid)
-    rvar, cdisp = rvar_and_cdisp(theta, packed, grid)
-    dinv = mask / (packed["err"] ** 2 + flux ** 2 * rvar)                                 # (npoints,)
-    U = (cdisp * flux * mask)[:, None] * (packed["band"][:, None] == jnp.arange(nbands)[None, :])  # (npoints, nbands)
-    DU = dinv[:, None] * U
-    S = jnp.linalg.inv(jnp.eye(nbands) + U.T @ DU)                                       # (nbands, nbands)
-
-    def apply(v):
-        # Woodbury: (D + U U^T)^-1 = D^-1 - D^-1 U (1 + U^T D^-1 U)^-1 U^T D^-1
-        dv = dinv.reshape(dinv.shape + (1,) * (v.ndim - 1)) * v
-        return dv - DU @ (S @ (DU.T @ v))
-    return apply
-
-
-def levenberg_marquardt(q0, scale, packed, grid, cinv, niter, loss="linear", f_scale=1.0,
-                        sigma=None, base=None, free=None):
-    """Minimise r^T C^-1 r (or its robust counterpart), with r = flux - model, by Levenberg-Marquardt.
-
-    The parameters are rescaled (``theta = q * scale``) so that they are all
-    of order 1 (x0 is ~1e-5). Only the parameters of `free` are fitted: the
-    model theta is ``base`` with its entries `free` set to ``q * scale``, so
-    fixed parameters keep their `base` value.
-
-    Parameters
-    ----------
-    q0 : jax.Array
-        Initial rescaled free parameters, shape (nfree,).
-
-    scale : jax.Array
-        Scale of each free parameter, shape (nfree,).
-
-    packed : dict
-        Packed arrays of the target.
-
-    grid : tuple
-        Output of :func:`saltjax.model.phase_grids`.
-
-    cinv : callable
-        Inverse covariance operator (see :func:`get_cinv_operator`).
-
-    niter : int
-        Number of iterations (fixed, for the JIT).
-
-    loss : str, optional
-        Robust loss (see :data:`saltjax.robust.LOSSES`). 'linear' (the default)
-        minimises the chi2 r^T C^-1 r; the other losses minimise the
-        IRLS-weighted objective rw^T C^-1 rw, with rw = sqrt(w) r and w the
-        weight of the standardised residual (see :mod:`saltjax.robust`). The
-        weights are recomputed at each iteration, under ``stop_gradient``.
-
-    f_scale : float, optional
-        Tuning scale of `loss`, in units of `sigma`. The default is 1.0.
-
-    sigma : jax.Array or None, optional
-        Standard deviation of each point used to standardise the residual,
-        shape (npoints,). Required if `loss` is not 'linear'. The default is None.
-
-    base : jax.Array or None, optional
-        Full (4,) model theta holding the values of the fixed parameters (the
-        entries `free` are ignored, taken from q). If None, zeros: all four
-        parameters free. The default is None.
-
-    free : numpy.ndarray or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c). If None, all four.
-        The default is None. Must be static (it sets the shapes of q and J).
-
-    Returns
-    -------
-    q : jax.Array
-        Best-fit rescaled free parameters, shape (nfree,).
-
-    obj : jax.Array
-        Objective (chi2 for `loss='linear'`) at `q`.
-
-    cov_q : jax.Array
-        Covariance of `q` (the free parameters): 2 x the inverse Hessian of the
-        objective (as Minuit HESSE). For a robust loss this is only approximate
-        (it ignores the residual dependence of the weights).
-    """
-    if loss != "linear" and sigma is None:
-        raise ValueError("sigma is required when loss is not 'linear'")
-
-    free = np.arange(4) if free is None else np.asarray(free)
-    base = jnp.zeros(4) if base is None else base
-
-    def theta_of(q):
-        """Full (t0, x0, x1, c): base with the free entries set to q * scale."""
-        return base.at[free].set(q * scale)
-
-    def model(q):
-        return bandflux(theta_of(q), packed, grid) * packed["mask"]
-
-    def residual_of(q):
-        return packed["flux"] * packed["mask"] - model(q)
-
-    weight = get_loss(loss)
-
-    def sw_of(q):
-        """Sqrt of the IRLS weights (1 for 'linear', so chi2 unchanged)."""
-        if loss == "linear":
-            return jnp.ones_like(packed["flux"])
-        return jnp.sqrt(jax.lax.stop_gradient(weight(residual_of(q) / sigma, f_scale)))
-
-    def obj(q):
-        rw = sw_of(q) * residual_of(q)
-        return rw @ cinv(rw)
-
-    def step(carry, _):
-        q, damping, obj_ = carry
-        sw = sw_of(q)
-        residual_w = sw * residual_of(q)
-        J = sw[:, None] * jax.jacfwd(model)(q)            # (npoints, 4), weights stopped
-        CJ = cinv(J)
-        A = J.T @ CJ                                      # (4, 4) normal matrix
-        q_new = q + jnp.linalg.solve(A + damping * jnp.diag(jnp.diag(A) + 1e-12), CJ.T @ residual_w)
-        obj_new = obj(q_new)
-        # accept the step if the objective decreases (and trust the quadratic model more)
-        better = obj_new < obj_
-        return (jnp.where(better, q_new, q), jnp.where(better, damping * 0.3, damping * 10.),
-                jnp.where(better, obj_new, obj_)), None
-
-    (q, _, obj_), _ = jax.lax.scan(step, (q0, 1e-3, obj(q0)), None, length=niter)
-    cov_q = 2. * jnp.linalg.inv(jax.hessian(obj)(q))       # as Minuit HESSE
-    return q, obj_, cov_q
-
-
-def fit_one(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10, nrefit=10, tol=0.1,
-            loss="linear", f_scale=1.0, free=None):
-    """Fit one target, following ``sncosmo.fit_lc`` for the model covariance.
-
-    A first fit without model covariance, then (if `modelcov`) refits with
-    the model covariance computed at the current best fit, until all
-    parameters move by less than `tol` sigma (or `nrefit` refits).
-
-    It is traced and compiled by :func:`fit_batch` (one call per target);
-    calling it directly (not compiled) is useful to check a single fit.
-
-    Parameters
-    ----------
-    theta0 : jax.Array
-        Initial (t0, x0, x1, c); the fixed parameters keep this value.
-
-    packed : dict
-        Packed arrays of the target.
-
-    grid : tuple
-        Output of :func:`saltjax.model.phase_grids`.
-
-    nbands : int
-        Number of bands of the tables.
-
-    modelcov, niter, niter_refit, nrefit, tol : optional
-        See :func:`fit_batch`.
-
-    loss, f_scale : optional
-        Robust loss and its tuning scale (see :func:`levenberg_marquardt`).
-        The refits standardise the residual with the full diagonal variance
-        ``err^2 + flux^2 * rvar`` at the current best fit.
-
-    free : numpy.ndarray or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c); the others stay
-        at their `theta0` value (e.g. ``[1, 2, 3]`` to fit x0, x1, c at fixed
-        t0 — a grid node). If None, all four. The default is None.
-
-    Returns
-    -------
-    dict
-        theta, cov (free parameters), chi2 (the plain chi2 at the best fit),
-        robust_loss (the objective minimised, only if `loss` is not 'linear'),
-        ndof (npoints - nfree), converged and nrefit.
-    """
-    free = np.arange(4) if free is None else np.asarray(free)
-    full_scale = jnp.array([1., theta0[1], 1., 1.])        # x0 rescaled to ~1
-    scale = full_scale[free]
-    q = theta0[free] / scale
-    q, obj, cov_q = levenberg_marquardt(q, scale, packed, grid,
-                                        get_cinv_operator(packed), niter, loss, f_scale,
-                                        packed["err"], base=theta0, free=free)
-    nrefit_done, converged = jnp.array(0), jnp.array(True)
-
-    def theta_of(q_):
-        return theta0.at[free].set(q_ * scale)
-
-    if modelcov:
-        def refit(carry, _):
-            q, obj, cov_q, converged, nrefit_done = carry
-            # model covariance at the current best fit (not differentiated)
-            theta = jax.lax.stop_gradient(theta_of(q))
-            cinv = get_cinv_operator(packed, theta, grid, nbands)
-            sigma = None
-            if loss != "linear":
-                rvar, _ = rvar_and_cdisp(theta, packed, grid)
-                sigma = jnp.sqrt(packed["err"] ** 2 + bandflux(theta, packed, grid) ** 2 * rvar)
-            q_new, obj_new, cov_new = levenberg_marquardt(q, scale, packed, grid, cinv, niter_refit,
-                                                          loss, f_scale, sigma, base=theta0, free=free)
-            moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
-            # once converged, keep the values (scan has a fixed length)
-            return (jnp.where(converged, q, q_new), jnp.where(converged, obj, obj_new),
-                    jnp.where(converged, cov_q, cov_new), converged | moved_little,
-                    nrefit_done + (~converged)), None
-
-        (q, obj, cov_q, converged, nrefit_done), _ = jax.lax.scan(
-            refit, (q, obj, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
-
-    out = dict(theta=theta_of(q),
-               cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))]
-                   .set(cov_q * jnp.outer(scale, scale)),      # fixed parameters: zero covariance
-               ndof=jnp.sum(packed["mask"]) - len(free),
-               converged=converged, nrefit=nrefit_done)
-    if loss == "linear":
-        out["chi2"] = obj
-    else:
-        # report the plain chi2 (comparable to sncosmo) and the objective minimised
-        theta = jax.lax.stop_gradient(theta_of(q))
-        cinv = get_cinv_operator(packed, theta, grid, nbands) if modelcov else get_cinv_operator(packed)
-        residual = (packed["flux"] * packed["mask"] - bandflux(theta, packed, grid) * packed["mask"])
-        out["chi2"] = residual @ cinv(residual)
-        out["robust_loss"] = obj
-    return out
-
-
-# ================== #
-#                    #
-#   Batches          #
-#                    #
-# ================== #
-@partial(jax.jit, static_argnames=("grid", "nbands", "modelcov", "niter", "niter_refit",
-                                   "nrefit", "tol", "loss", "f_scale", "free"))
-def fit_batch(theta0, packed, grid, nbands, modelcov=True, niter=20, niter_refit=10,
-              nrefit=10, tol=0.1, loss="linear", f_scale=1.0, free=None):
-    """Fit a batch of targets (vectorised :func:`fit_one`).
-
-    Parameters
-    ----------
-    theta0 : jax.Array
-        Initial (t0, x0, x1, c), shape (ntargets, 4).
-
-    packed : dict
-        Packed arrays of the targets (one row per target).
-
-    grid : tuple
-        Output of :func:`saltjax.model.phase_grids`.
-
-    nbands : int
-        Number of bands of the tables.
-
-    modelcov : bool, optional
-        Include the model covariance (as ``sncosmo.fit_lc``). The default is True.
-
-    niter : int, optional
-        Number of Levenberg-Marquardt iterations of the first fit.
-        The default is 20.
-
-    niter_refit : int, optional
-        Number of iterations of each refit with model covariance.
-        The default is 10.
-
-    nrefit : int, optional
-        Maximum number of refits with model covariance. The default is 10.
-
-    tol : float, optional
-        Refits stop when all parameters move by less than `tol` sigma.
-        The default is 0.1 (as sncosmo).
-
-    loss, f_scale : optional
-        Robust loss and its tuning scale (see :func:`levenberg_marquardt`).
-
-    free : tuple of int or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c) (see
-        :func:`fit_one`); a static argument (it sets the shape of the fit).
-        If None, all four. The default is None.
-
-    Returns
-    -------
-    dict
-        theta, cov, chi2, ndof, converged and nrefit, one entry per target.
-    """
-    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
-    return jax.vmap(lambda theta_, packed_: fit_one(theta_, packed_, grid, nbands, modelcov, niter,
-                                                    niter_refit, nrefit, tol, loss, f_scale, free))(theta0, packed)
-
-
-@partial(jax.jit, static_argnames=("grid", "t0_offsets", "c_values", "free"))
-def initial_batch(packed, theta_in, grid, t0_offsets=(0.,), c_values=None, free=None):
-    """Get the initial guess of a batch of targets.
-
-    t0 is scanned over `t0_offsets` (and c over `c_values`, if given), x0 is
-    solved linearly, and the lowest chi2 is kept.
-
-    Parameters
-    ----------
-    packed : dict
-        Packed arrays of the targets (one row per target).
-
-    theta_in : jax.Array
-        Starting (t0, x0, x1, c), shape (ntargets, 4); x0 is ignored.
-
-    grid : tuple
-        Output of :func:`saltjax.model.phase_grids`.
-
-    t0_offsets : tuple, optional
-        Offsets added to the starting t0. The default is (0.,).
-
-    c_values : tuple or None, optional
-        Colors to try. If None, the starting c. The default is None.
-
-    free : tuple of int or None, optional
-        Indices of the fitted parameters in (t0, x0, x1, c); the scan may
-        change them only, the others keep their `theta_in` value. If None,
-        all four. The default is None.
-
-    Returns
-    -------
-    jax.Array
-        Initial (t0, x0, x1, c), shape (ntargets, 4).
-    """
-    free_ = np.asarray(range(4)) if free is None else np.asarray([int(i) for i in free])
-
-    # grid of (t0 offset, c) trials; c = nan means "keep the starting c"
-    dt0, color = jnp.meshgrid(jnp.asarray(t0_offsets),
-                              jnp.asarray(c_values if c_values is not None else (jnp.nan,)))
-    dt0, color = dt0.ravel(), color.ravel()
-
-    def initial_one(packed_, theta_):
-        weight = packed_["mask"] / packed_["err"] ** 2
-
-        def trial(dt0_, color_):
-            theta_trial = theta_.at[0].add(dt0_).at[1].set(1.).at[3].set(
-                jnp.where(jnp.isnan(color_), theta_[3], color_))
-            model_flux = bandflux(theta_trial, packed_, grid)          # for x0 = 1
-            # x0: weighted linear least squares
-            norm = jnp.sum(weight * model_flux * model_flux)
-            x0 = jnp.clip(jnp.sum(weight * model_flux * packed_["flux"]) / jnp.where(norm > 0, norm, 1.),
-                          1e-15, None)
-            return theta_trial.at[1].set(x0), jnp.sum(weight * (packed_["flux"] - x0 * model_flux) ** 2)
-
-        thetas, chi2 = jax.vmap(trial)(dt0, color)
-        best = thetas[jnp.argmin(chi2)]
-        # the fixed parameters never move: restore them from theta_in
-        fixed = np.setdiff1d(np.arange(4), free_)
-        return best.at[fixed].set(theta_[fixed])
-
-    return jax.vmap(initial_one)(packed, theta_in)
-
-
-# ================== #
-#                    #
 #   Compilation      #
 #                    #
 # ================== #
@@ -787,7 +380,7 @@ def get_compiled(fn, args, static):
     Parameters
     ----------
     fn : callable
-        A jitted function (e.g. :func:`fit_batch`).
+        A jitted function (e.g. :func:`fit_pointwise_batch`).
 
     args : tuple
         Positional (array) arguments.
@@ -842,3 +435,498 @@ def get_ncompiled():
         Number of compiled (function, shapes, static arguments).
     """
     return len(_COMPILED)
+
+
+# ================== #
+#                    #
+#   Pointwise engine #
+#                    #
+# ================== #
+
+# static models, by key (the compiled functions look them up from their static
+# 'smodel' argument, so that the compilation cache key stays hashable)
+_STATICS = {}
+
+
+def get_static_model(source="salt2", version=None, modeldir=None, c_max=1.5, spacing=5.):
+    """Get the static objects of the pointwise model: the raw SALT surfaces.
+
+    These have fixed shapes for a given source, so the compiled kernel does
+    not depend on the survey.
+
+    Parameters
+    ----------
+    source : str or sncosmo.SALT2Source or sncosmo.SALT3Source, optional
+        SALT2 or SALT3 source (name or instance). The default is 'salt2'.
+
+    version : str or None, optional
+        Version of the source, if given by name. The default is None (latest).
+
+    modeldir : str or None, optional
+        Directory of the source files; required for a source instance that is
+        not registered in sncosmo. The default is None.
+
+    c_max : float, optional
+        Maximum absolute SALT color to support exactly (it bounds the number
+        of color terms of each batch). The default is 1.5.
+
+    spacing : float, optional
+        Wavelength step of the band integrations [A]. The default is 5.
+
+    Returns
+    -------
+    dict
+        The surfaces and grids: 'M' (M0 and M1 at their phase nodes, shape
+        (2, nphase, nwave)), 'M_wave', 'phM', 'V' (LCRV00, LCRV11, LCRV01 and
+        errscale -- 1 for SALT3 -- at their phase nodes, shape
+        (4, nphase_var, nwave_var)), 'V_wave', 'phV', 'edge_m' / 'edge_v'
+        (the edge phase nodes, as ``sncosmo``), 'source', 'wave_range',
+        'relative_var', 'c_max', 'spacing' and 'key' (compilation identity).
+    """
+    src = get_salt_source(source, version)
+    kind = _SOURCE_KINDS[type(src)]
+    relative_var = kind == "salt2"
+    modeldir = get_modeldir(src) if modeldir is None else os.path.abspath(modeldir)
+    surfaces = load_surfaces(modeldir, kind, src._SCALE_FACTOR)
+    check_surface_grids(surfaces)
+
+    variance_keys = [key_ for key_ in ("LCRV00", "LCRV11", "LCRV01", "errscale") if key_ in surfaces]
+    V = [surfaces[key_].values for key_ in variance_keys]        # each on its own wave grid
+    V_wave = [surfaces[key_].wave for key_ in variance_keys]
+    nphase, nwave = surfaces["M0"].values.shape
+    nphase_var = surfaces["LCRV00"].values.shape[0]
+    if "errscale" not in surfaces:       # SALT3: no error scaling
+        V.append(np.ones((nphase_var, len(V_wave[0]))))
+        V_wave.append(V_wave[0])
+    static = dict(M=np.stack([surfaces["M0"].values, surfaces["M1"].values]),
+                  M_wave=surfaces["M0"].wave, phM=surfaces["M0"].phase,
+                  V=V, V_wave=V_wave, phV=surfaces["LCRV00"].phase,
+                  edge_m=[0, 1, nphase - 2, nphase - 1], edge_v=[0, 1, nphase_var - 2, nphase_var - 1],
+                  source=src, wave_range=(float(src.minwave()), float(src.maxwave())),
+                  relative_var=relative_var, c_max=float(c_max), spacing=float(spacing),
+                  key=f"{src.name}|{src.version}|{modeldir}|{c_max}|{spacing}")
+    _STATICS[static["key"]] = static
+    return static
+
+
+def make_pointwise_model(static, nnodes, nnodes0, nc):
+    """Get the compiled kernel of the pointwise model.
+
+    The closure holds the surfaces as constants: the compiled function only
+    depends on the source (fixed shapes) and on the batch shapes `nnodes`,
+    `nnodes0` and `nc` -- never on the bandpasses or on the survey.
+
+    A fresh closure is built at each call and must not be reused across
+    compilations: tracing a closure created while lowering another computation
+    into this one makes jax turn its constants (and some intermediates) into
+    inputs of the new computation, which then fails at call time.
+
+    Parameters
+    ----------
+    static : dict
+        Output of :func:`get_static_model`.
+    nnodes, nnodes0 : int
+        Node spans of the flux / variance integrals (see :func:`saltjax.data.build_point_data`).
+    nc : int
+        Number of color terms.
+
+    Returns
+    -------
+    callable
+        ``model(theta, pt)``: ``(flux, rvar, cdisp)`` per point, for
+        ``theta = (t0, x0, x1, c)`` and the per-target arrays `pt` (one target
+        of :func:`saltjax.data.build_point_data`).
+    """
+    with enable_x64(True):        # the surfaces are kept in float64
+        M = jnp.asarray(static["M"])                          # (2, nphase, nwave)
+        M_edge = M[:, np.asarray(static["edge_m"])]           # (2, 4, nwave)
+    phM = static["phM"]
+    phase0, dphase, nphase = float(phM[0]), float(phM[1] - phM[0]), len(phM)
+    phV = static["phV"]
+    phase0v, dphasev, nphasev = float(phV[0]), float(phV[1] - phV[0]), len(phV)
+    nwave = M.shape[2]
+    relative_var = static["relative_var"]
+    nodes, nodes0 = jnp.arange(nnodes), jnp.arange(nnodes0)
+    powers = jnp.arange(nc)
+
+    def model(theta, pt):
+        t0, x0, x1, c = theta
+        a = 1. / (1. + pt["z"])
+        phase = (pt["t"] - t0) * a
+
+        # phase interpolation (sncosmo kernel, bilinear in the edge intervals)
+        idxph, wph = kernel_weights((phase - phase0) / dphase, nphase, xp=jnp)
+        first, last = idxph[:, 1] == 0, idxph[:, 1] == nphase - 2
+        idxv, wv = kernel_weights((phase - phase0v) / dphasev, nphasev, xp=jnp)
+        first_v, last_v = idxv[:, 1] == 0, idxv[:, 1] == nphasev - 2
+
+        # surfaces at the (phase, wavelength) nodes of each point
+        node = jnp.clip(pt["lo"][:, None] + nodes, 0, nwave - 1)
+        M4 = M[:, idxph[:, :, None], node[:, None, :]]       # (2, n, 4, nnodes)
+        Me = M_edge[:, :, node.ravel()].reshape(2, 4, len(phase), nnodes).transpose(0, 2, 1, 3)
+
+        # the edge intervals take the edge-node values (linear fold) in slots 1, 2
+        Me_used = Me.at[:, :, 1].set(jnp.where(first[:, None], Me[:, :, 0],
+                                               jnp.where(last[:, None], Me[:, :, 2], Me[:, :, 1])))
+        Me_used = Me_used.at[:, :, 2].set(jnp.where(first[:, None], Me[:, :, 1],
+                                                    jnp.where(last[:, None], Me[:, :, 3], Me[:, :, 2])))
+        w_edge = jnp.zeros_like(wph)
+        w_edge = w_edge.at[:, 1].set(wph[:, 1] * (first | last))
+        w_edge = w_edge.at[:, 2].set(wph[:, 2] * (first | last))
+        w_cubic = wph - w_edge
+
+        # band integrals at the phase of each point: cubic fold + edge correction
+        def band_integrals(G_, Ge_):
+            cubic = jnp.einsum("kijm,imn,ij->kin", M4, G_, w_cubic)
+            edge = jnp.einsum("kijm,imn,ij->kin", Me_used, Ge_, w_edge)
+            return cubic + edge
+
+        F = band_integrals(pt["G"], pt["Ge"])                 # (2, n, nc)
+
+        # color factor and flux
+        color = jnp.sum(F * (c ** powers)[None], axis=-1) * 10. ** (-0.4 * c * pt["CLb"])
+        flux = x0 * (color[0] + x1 * color[1]) * pt["zpn"]
+
+        # model variance: M0 / M1 integrals, LCRV / errscale at wave_eff
+        F0 = band_integrals(pt["G0"][:, :, None], pt["Ge0"][:, :, None])[:, :, 0]   # (2, n)
+        flux0, ftot = F0[0], F0[0] + x1 * F0[1]
+        Vnodes = jnp.take_along_axis(pt["Vcol"], idxv[:, None, :], axis=2)          # (n, 4, 4)
+        Vnodes = Vnodes.at[:, :, 1].set(jnp.where(first_v[:, None], pt["Vecol"][:, :, 0],
+                                                  jnp.where(last_v[:, None], pt["Vecol"][:, :, 2],
+                                                            Vnodes[:, :, 1])))
+        Vnodes = Vnodes.at[:, :, 2].set(jnp.where(first_v[:, None], pt["Vecol"][:, :, 1],
+                                                  jnp.where(last_v[:, None], pt["Vecol"][:, :, 3],
+                                                            Vnodes[:, :, 2])))
+        Vt = jnp.sum(Vnodes * wv[:, None, :], axis=-1)                              # (n, 4)
+        variance = Vt[:, 0] + 2. * x1 * Vt[:, 2] + x1 * x1 * Vt[:, 1]
+        variance = jnp.where(variance < 0., 1e-4, variance)          # as sncosmo
+        numerator = flux0 if relative_var else jnp.ones_like(ftot)
+        rvar = jnp.where(ftot <= 0., 1e4,
+                         variance * (numerator / jnp.where(ftot == 0., 1., ftot)) ** 2 * Vt[:, 3] ** 2)
+        return flux, rvar, pt["CD"]
+
+    return model
+
+
+def get_cinv_pointwise(pt, model, theta=None, disjoint=True, nblocks=None):
+    """Get the operator v -> C^-1 v of the data covariance (+ model covariance).
+
+    Without `theta`: C = diag(fluxerr^2). With `theta`: C = diag(fluxerr^2) +
+    f f^T rcov(theta), block-diagonal with one block per band. Disjoint blocks
+    (per-SN bandpasses: each block belongs to a single target) are inverted
+    with scatter-adds over the dynamic block ids; shared blocks use a dense
+    Woodbury.
+
+    Parameters
+    ----------
+    pt : dict
+        Per-target arrays of one target (see :func:`saltjax.data.build_point_data`).
+    model : callable
+        The pointwise model (see :func:`make_pointwise_model`).
+    theta : jax.Array or None, optional
+        (t0, x0, x1, c) at which the model covariance is computed. If None,
+        no model covariance. The default is None.
+    disjoint : bool, optional
+        Each covariance block belongs to a single target. The default is True.
+    nblocks : int or None, optional
+        Number of band labels; required when not `disjoint`. The default is None.
+
+    Returns
+    -------
+    callable
+        ``apply(v)``: C^-1 v, for v of shape (npoints,) or (npoints, k).
+        Masked (padded) points have C^-1 = 0.
+    """
+    mask = pt["mask"]
+    if theta is None:
+        dinv = mask / pt["err"] ** 2
+
+        def apply_diagonal(v):
+            return dinv.reshape(dinv.shape + (1,) * (v.ndim - 1)) * v
+        return apply_diagonal
+
+    flux, rvar, cdisp = model(theta, pt)
+    dinv = mask / (pt["err"] ** 2 + flux ** 2 * rvar)
+    u = cdisp * flux * mask
+
+    if not disjoint:
+        # dense Woodbury: one column per band label
+        U = (cdisp * flux * mask)[:, None] * (pt["bandid"][:, None] == jnp.arange(nblocks)[None, :])
+        DU = dinv[:, None] * U
+        S = jnp.linalg.inv(jnp.eye(nblocks) + U.T @ DU)
+
+        def apply_dense(v):
+            dv = dinv.reshape(dinv.shape + (1,) * (v.ndim - 1)) * v
+            return dv - DU @ (S @ (DU.T @ v))
+        return apply_dense
+
+    # disjoint blocks: S_b = 1 / (1 + sum_{i in b} dinv_i u_i^2), by scatter-adds
+    blockid = pt["blockid"]
+    nbuf = max(mask.shape[0], int(nblocks) + 1 if nblocks is not None else 0)
+    du = dinv * u
+
+    def apply(v):
+        # Woodbury: (D + U U^T)^-1 = D^-1 - D^-1 U (1 + U^T D^-1 U)^-1 U^T D^-1
+        extra = (1,) * (v.ndim - 1)
+        dv = dinv.reshape(dinv.shape + extra) * v
+        s = jnp.zeros(nbuf).at[blockid].add(du * u)
+        tv = jnp.zeros((nbuf,) + v.shape[1:]).at[blockid].add(du.reshape(du.shape + extra) * v)
+        denom = (1. + s)[blockid].reshape((-1,) + extra)
+        return dv - du.reshape(du.shape + extra) * tv[blockid] / denom
+    return apply
+
+
+def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linear", f_scale=1.0,
+                                  sigma=None, base=None, free=None):
+    """Minimise r^T C^-1 r (or its robust counterpart) by Levenberg-Marquardt.
+
+    Parameters
+    ----------
+    q0, scale : jax.Array
+        Initial rescaled free parameters and their scale, shape (nfree,).
+    pt : dict
+        Per-target arrays of one target.
+    model : callable
+        The pointwise model (see :func:`make_pointwise_model`).
+    cinv : callable
+        Inverse covariance operator (see :func:`get_cinv_pointwise`).
+    niter : int
+        Number of iterations (fixed, for the JIT).
+    loss : str, optional
+        Robust loss (see :data:`saltjax.robust.LOSSES`). The default is 'linear'.
+    f_scale : float, optional
+        Tuning scale of `loss`. The default is 1.0.
+    sigma : jax.Array or None, optional
+        Standard deviation of each point (robust losses only). The default is None.
+    base : jax.Array or None, optional
+        Full (4,) model theta holding the fixed parameters. The default is None.
+    free : numpy.ndarray or None, optional
+        Indices of the fitted parameters. The default is None (all four).
+
+    Returns
+    -------
+    q : jax.Array
+        Best-fit rescaled free parameters, shape (nfree,).
+    obj : jax.Array
+        Objective (chi2 for `loss='linear'`) at `q`.
+    cov_q : jax.Array
+        Covariance of `q` (2 x the inverse Hessian of the objective).
+    """
+    if loss != "linear" and sigma is None:
+        raise ValueError("sigma is required when loss is not 'linear'")
+
+    free = np.arange(4) if free is None else np.asarray(free)
+    base = jnp.zeros(4) if base is None else base
+
+    def theta_of(q):
+        return base.at[free].set(q * scale)
+
+    def model_of(q):
+        return model(theta_of(q), pt)[0] * pt["mask"]
+
+    def residual_of(q):
+        return pt["flux"] * pt["mask"] - model_of(q)
+
+    weight = get_loss(loss)
+
+    def sw_of(q):
+        if loss == "linear":
+            return jnp.ones_like(pt["flux"])
+        return jnp.sqrt(jax.lax.stop_gradient(weight(residual_of(q) / sigma, f_scale)))
+
+    def obj(q):
+        rw = sw_of(q) * residual_of(q)
+        return rw @ cinv(rw)
+
+    def step(carry, _):
+        q, damping, obj_ = carry
+        sw = sw_of(q)
+        residual_w = sw * residual_of(q)
+        J = sw[:, None] * jax.jacfwd(model_of)(q)            # (npoints, 4)
+        CJ = cinv(J)
+        A = J.T @ CJ
+        q_new = q + jnp.linalg.solve(A + damping * jnp.diag(jnp.diag(A) + 1e-12), CJ.T @ residual_w)
+        obj_new = obj(q_new)
+        better = obj_new < obj_
+        return (jnp.where(better, q_new, q), jnp.where(better, damping * 0.3, damping * 10.),
+                jnp.where(better, obj_new, obj_)), None
+
+    (q, _, obj_), _ = jax.lax.scan(step, (q0, 1e-3, obj(q0)), None, length=niter)
+    cov_q = 2. * jnp.linalg.inv(jax.hessian(obj)(q))         # as Minuit HESSE
+    return q, obj_, cov_q
+
+
+def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter=20, niter_refit=10,
+                      nrefit=10, tol=0.1, loss="linear", f_scale=1.0, free=None):
+    """Fit one target, following ``sncosmo.fit_lc`` for the model covariance.
+
+    Parameters
+    ----------
+    theta0 : jax.Array
+        Initial (t0, x0, x1, c); the fixed parameters keep this value.
+    pt : dict
+        Per-target arrays of one target.
+    model : callable
+        The pointwise model (see :func:`make_pointwise_model`).
+    disjoint, nblocks : bool, int
+        Covariance block structure (see :func:`get_cinv_pointwise`).
+    modelcov, niter, niter_refit, nrefit, tol : optional
+        See :func:`saltjax.fit.fit_salt`.
+    loss, f_scale : optional
+        Robust loss and its tuning scale. The default is 'linear', 1.0.
+    free : numpy.ndarray or None, optional
+        Indices of the fitted parameters in (t0, x0, x1, c). The default is None.
+
+    Returns
+    -------
+    dict
+        theta, cov, chi2, ndof, converged, nrefit (and robust_loss with a
+        robust loss).
+    """
+    free = np.arange(4) if free is None else np.asarray(free)
+    full_scale = jnp.array([1., theta0[1], 1., 1.])
+    scale = full_scale[free]
+    q = theta0[free] / scale
+    q, obj, cov_q = levenberg_marquardt_pointwise(q, scale, pt, model,
+                                                  get_cinv_pointwise(pt, model), niter, loss, f_scale,
+                                                  pt["err"], base=theta0, free=free)
+    nrefit_done, converged = jnp.array(0), jnp.array(True)
+
+    def theta_of(q_):
+        return theta0.at[free].set(q_ * scale)
+
+    if modelcov:
+        def refit(carry, _):
+            q, obj, cov_q, converged, nrefit_done = carry
+            theta = jax.lax.stop_gradient(theta_of(q))
+            cinv = get_cinv_pointwise(pt, model, theta, disjoint, nblocks)
+            sigma = None
+            if loss != "linear":
+                flux_, rvar_, _ = model(theta, pt)
+                sigma = jnp.sqrt(pt["err"] ** 2 + flux_ ** 2 * rvar_)
+            q_new, obj_new, cov_new = levenberg_marquardt_pointwise(q, scale, pt, model, cinv,
+                                                                    niter_refit, loss, f_scale, sigma,
+                                                                    base=theta0, free=free)
+            moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
+            return (jnp.where(converged, q, q_new), jnp.where(converged, obj, obj_new),
+                    jnp.where(converged, cov_q, cov_new), converged | moved_little,
+                    nrefit_done + (~converged)), None
+
+        (q, obj, cov_q, converged, nrefit_done), _ = jax.lax.scan(
+            refit, (q, obj, cov_q, jnp.array(False), nrefit_done), None, length=nrefit)
+
+    out = dict(theta=theta_of(q),
+               cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))]
+                   .set(cov_q * jnp.outer(scale, scale)),
+               ndof=jnp.sum(pt["mask"]) - len(free),
+               converged=converged, nrefit=nrefit_done)
+    if loss == "linear":
+        out["chi2"] = obj
+    else:
+        theta = jax.lax.stop_gradient(theta_of(q))
+        cinv = (get_cinv_pointwise(pt, model, theta, disjoint, nblocks) if modelcov
+                else get_cinv_pointwise(pt, model))
+        residual = pt["flux"] * pt["mask"] - model(theta, pt)[0] * pt["mask"]
+        out["chi2"] = residual @ cinv(residual)
+        out["robust_loss"] = obj
+    return out
+
+
+@partial(jax.jit, static_argnames=("smodel", "nnodes", "nnodes0", "nc", "t0_offsets", "c_values", "free"))
+def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
+                      t0_offsets=(0.,), c_values=None, free=None):
+    """Initial guess of a batch of targets.
+
+    Parameters
+    ----------
+    theta_in : jax.Array
+        Starting (t0, x0, x1, c), shape (ntargets, 4); x0 is ignored.
+    packed : dict
+        Packed arrays of the batch (one row per target).
+    smodel : str
+        Key of the static model (see :func:`get_static_model`).
+    nnodes, nnodes0, nc : int
+        Compiled shapes of the batch (see :func:`saltjax.data.build_point_data`).
+    t0_offsets : tuple, optional
+        Offsets added to the starting t0. The default is (0.,).
+    c_values : tuple or None, optional
+        Colors to try. The default is None (the starting c).
+    free : tuple of int or None, optional
+        Indices of the fitted parameters. The default is None (all four).
+
+    Returns
+    -------
+    jax.Array
+        Initial (t0, x0, x1, c), shape (ntargets, 4).
+    """
+    model = make_pointwise_model(_STATICS[smodel], nnodes, nnodes0, nc)
+    free_ = np.arange(4) if free is None else np.asarray([int(i) for i in free])
+
+    dt0, color = jnp.meshgrid(jnp.asarray(t0_offsets),
+                              jnp.asarray(c_values if c_values is not None else (jnp.nan,)))
+    dt0, color = dt0.ravel(), color.ravel()
+
+    def initial_one(packed_, theta_):
+        weight = packed_["mask"] / packed_["err"] ** 2
+
+        # scan over the trials (not a vmap): the model gather would otherwise be
+        # materialized over (ntrials, ntargets, ...), tens of GB for the default
+        # 204-trial grid. The strict < keeps the first minimum, as argmin does.
+        def body(carry, inp):
+            best_theta, best_chi2 = carry
+            dt0_, color_ = inp
+            theta_trial = theta_.at[0].add(dt0_).at[1].set(1.).at[3].set(
+                jnp.where(jnp.isnan(color_), theta_[3], color_))
+            model_flux = model(theta_trial, packed_)[0]      # for x0 = 1
+            norm = jnp.sum(weight * model_flux * model_flux)
+            x0 = jnp.clip(jnp.sum(weight * model_flux * packed_["flux"]) / jnp.where(norm > 0, norm, 1.),
+                          1e-15, None)
+            theta_solved = theta_trial.at[1].set(x0)
+            chi2 = jnp.sum(weight * (packed_["flux"] - x0 * model_flux) ** 2)
+            better = chi2 < best_chi2
+            return (jnp.where(better, theta_solved, best_theta), jnp.where(better, chi2, best_chi2)), None
+
+        carry0 = (theta_.at[1].set(1.), jnp.inf)
+        (best_theta, _), _ = jax.lax.scan(body, carry0, (dt0, color))
+        fixed = np.setdiff1d(np.arange(4), free_)
+        return best_theta.at[fixed].set(theta_[fixed])
+
+    return jax.vmap(initial_one)(packed, theta_in)
+
+
+@partial(jax.jit, static_argnames=("smodel", "nnodes", "nnodes0", "nc", "disjoint", "nblocks",
+                                   "modelcov", "nrefit", "loss", "f_scale", "free"))
+def fit_pointwise_batch(theta0, packed, smodel, nnodes, nnodes0, nc, disjoint, nblocks,
+                        modelcov=True, nrefit=10, loss="linear", f_scale=1.0, free=None):
+    """Fit a batch of targets (vectorised :func:`fit_one_pointwise`).
+
+    Parameters
+    ----------
+    theta0 : jax.Array
+        Initial (t0, x0, x1, c), shape (ntargets, 4).
+    packed : dict
+        Packed arrays of the batch (one row per target).
+    smodel : str
+        Key of the static model (see :func:`get_static_model`).
+    nnodes, nnodes0, nc : int
+        Compiled shapes of the batch (see :func:`saltjax.data.build_point_data`).
+    disjoint, nblocks : bool, int
+        Covariance block structure (see :func:`get_cinv_pointwise`).
+    modelcov, nrefit : optional
+        See :func:`fit_one_pointwise`.
+    loss, f_scale : optional
+        Robust loss and its tuning scale. The default is 'linear', 1.0.
+    free : tuple of int or None, optional
+        Indices of the fitted parameters. The default is None (all four).
+
+    Returns
+    -------
+    dict
+        theta, cov, chi2, ndof, converged and nrefit, one entry per target.
+    """
+    model = make_pointwise_model(_STATICS[smodel], nnodes, nnodes0, nc)
+    free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
+    return jax.vmap(lambda theta_, pt_: fit_one_pointwise(theta_, pt_, model, disjoint, nblocks,
+                                                          modelcov, 20, 10, nrefit, 0.1, loss, f_scale,
+                                                          free))(theta0, packed)
+
