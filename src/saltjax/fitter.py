@@ -587,9 +587,11 @@ def make_pointwise_model(static, nnodes, nnodes0, nc):
         color = jnp.sum(F * (c ** powers)[None], axis=-1) * 10. ** (-0.4 * c * pt["CLb"])
         flux = x0 * (color[0] + x1 * color[1]) * pt["zpn"]
 
-        # model variance: M0 / M1 integrals, LCRV / errscale at wave_eff
+        # model variance: M0 / M1 integrals (band averages for SALT3, as
+        # sncosmo: rescaled by "Vnrm"), LCRV / errscale at wave_eff
         F0 = band_integrals(pt["G0"][:, :, None], pt["Ge0"][:, :, None])[:, :, 0]   # (2, n)
-        flux0, ftot = F0[0], F0[0] + x1 * F0[1]
+        flux0 = F0[0]
+        ftot = (F0[0] + x1 * F0[1]) / pt["Vnrm"]
         Vnodes = jnp.take_along_axis(pt["Vcol"], idxv[:, None, :], axis=2)          # (n, 4, 4)
         Vnodes = Vnodes.at[:, :, 1].set(jnp.where(first_v[:, None], pt["Vecol"][:, :, 0],
                                                   jnp.where(last_v[:, None], pt["Vecol"][:, :, 2],

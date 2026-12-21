@@ -244,6 +244,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         return pandas.DataFrame(columns=PARAMS)
 
     results = _get_results_(out, z, parameter_table(effects, index=truth.index), indexes, free=free)
+    results.index.name = targets.index.name
     check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit)
     return results
 

@@ -202,8 +202,8 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     dict
         Packed arrays (one row per target; padded points are zero): the
         lightcurves ('t', 'flux', 'err', 'zpn', 'mask'), the per-point model
-        data ('z', 'CLb', 'lo', 'G', 'Ge', 'lo0', 'G0', 'Ge0', 'Vcol',
-        'Vecol', 'CD', 'blockid', 'bandid'), plus the meta entries 'nnodes'
+        data ('z', 'CLb', 'lo', 'G', 'Ge', 'lo0', 'G0', 'Ge0', 'Vnrm',
+        'Vcol', 'Vecol', 'CD', 'blockid', 'bandid'), plus the meta entries 'nnodes'
         and 'nnodes0' (node spans of the flux / variance integrals), 'nc'
         (number of color terms), 'disjoint' (True when each covariance block
         belongs to a single target) and 'nbands' (number of labels).
@@ -280,6 +280,7 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     bp_max = np.array([grid_["bp"].maxwave() for grid_ in grids])[label_of_point]
     grid_v, dwave_v, valid_v = _shifted_grids_(a_point * bp_min, a_point * bp_max, static["spacing"])
     P0 = np.zeros(grid_v.shape)
+    S0 = np.zeros(npts)                                       # sum of the transmission weights
     for ilabel, grid_ in enumerate(grids):
         pts = np.flatnonzero(label_of_point == ilabel)
         if len(pts) == 0:
@@ -287,11 +288,17 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
         obs_wave = grid_v[pts] / a_point[pts][:, None]        # observer-frame wavelengths
         trans_v = np.interp(obs_wave.ravel(), grid_["bp"].wave, grid_["bp"].trans).reshape(obs_wave.shape)
         P0[pts] = np.where(valid_v[pts], trans_v * grid_v[pts] * dwave_v[pts][:, None] / HC_ERG_AA, 0.)
+        S0[pts] = np.where(valid_v[pts], trans_v * grid_v[pts], 0.).sum(-1)
     idx0, weights0, weights0_linear = _kernels_(grid_v, static["M_wave"])
     lo0 = idx0.min((-2, -1))
     nnodes0 = _snap_(int((idx0.max((-2, -1)) + 1 - lo0).max()))
     G0 = _fold_(idx0, weights0, P0[..., None], lo0, nnodes0)[:, :, 0]
     Ge0 = _fold_(idx0, weights0_linear, P0[..., None], lo0, nnodes0)[:, :, 0]
+
+    # SALT3: sncosmo divides the model variance by the band average (not the
+    # band integral) of M0 + x1 M1; the average is the integral rescaled by
+    # this per-point factor (the spacing is constant within each grid)
+    Vnrm = np.where(static["relative_var"], 1., dwave_v * S0 / HC_ERG_AA)
 
     # LCRV / errscale at the effective (rest-frame) wavelength of each shifted
     # bandpass (as sncosmo), and color dispersion
@@ -320,6 +327,7 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
         out[key_] = _pad1d_(value_, position, slot, ntargets, npoints)
     for key_, value_ in dict(G=G, Ge=Ge, G0=G0, Ge0=Ge0, Vcol=Vcol, Vecol=Vecol).items():
         out[key_] = _padnd_(value_, position, slot, ntargets, npoints)
+    out["Vnrm"] = _padnd_(Vnrm, position, slot, ntargets, npoints, fill=1.)   # padded points: unused
     out.update(nnodes=nnodes, nnodes0=nnodes0, nc=nc, disjoint=disjoint, nbands=len(labels))
     return out
 
@@ -336,9 +344,9 @@ def _pad1d_(values, position, slot, ntargets, npoints):
     return out.reshape(ntargets, npoints)
 
 
-def _padnd_(values, position, slot, ntargets, npoints):
+def _padnd_(values, position, slot, ntargets, npoints, fill=0.):
     """Scatter per-point arrays (npts, ...) to padded (ntargets, npoints, ...)."""
-    out = np.zeros((ntargets * npoints,) + values.shape[1:], dtype=values.dtype)
+    out = np.full((ntargets * npoints,) + values.shape[1:], fill, dtype=np.asarray(values).dtype)
     out[position * npoints + slot] = values
     return out.reshape((ntargets, npoints) + values.shape[1:])
 
