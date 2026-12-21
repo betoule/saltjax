@@ -35,9 +35,9 @@ import jax.numpy as jnp
 from functools import partial
 
 from .data import (LC_KEYS, check_magsys, get_time_key, get_target_position,
-                   select_covered_points, select_phase_range, get_lightcurve_arrays)
+                   select_covered_points, select_phase_range, get_lightcurve_arrays,
+                   get_band_grids, pad_band_grids)
 from .effects import get_effects, parameter_table, transmission
-from .tables import get_band_grids, pad_band_grids
 from .fit import get_bucket_length
 from .fitter import enable_x64, get_compiled, compile_all
 

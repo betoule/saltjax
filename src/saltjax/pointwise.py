@@ -46,14 +46,13 @@ import jax
 import jax.numpy as jnp
 
 from .kernel import kernel_weights
-from .tables import (get_salt_source, load_surfaces, check_surface_grids, get_modeldir,
-                     get_ncolor_terms, bandpass_digest, _SOURCE_KINDS, LN10_04)
 from .effects import get_effects, parameter_table, transmission, wave_limits
-from .data import (get_time_key, check_magsys, get_target_position, select_phase_range,
-                   get_lightcurve_slots, get_lightcurve_arrays)
+from .data import (bandpass_digest, LN10_04, get_time_key, check_magsys, get_target_position,
+                   select_phase_range, get_lightcurve_slots, get_lightcurve_arrays)
 from .fit import get_initial_theta, get_bucket_length, select_fittable, check_results, PARAMS
 from .robust import get_loss
-from .fitter import enable_x64, get_compiled, compile_all
+from .fitter import (enable_x64, get_compiled, compile_all, get_salt_source, load_surfaces,
+                     check_surface_grids, get_modeldir, get_ncolor_terms, _SOURCE_KINDS)
 
 __all__ = ["fit_lc_pointwise", "get_static_model", "build_point_data", "make_pointwise_model"]
 

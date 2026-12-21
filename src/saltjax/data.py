@@ -19,13 +19,16 @@ products: :func:`get_colorlaw_terms`, :func:`get_band_integrand`,
 :func:`get_redshift_tables` (lightcurves).
 """
 
+import hashlib
 import warnings
 
 import numpy as np
 from scipy import sparse
+import sncosmo
+from sncosmo.constants import HC_ERG_AA
+from sncosmo.utils import integration_grid
 
 from .kernel import kernel_weights
-from .tables import EDGE_NODES, LN10_04
 from .effects import get_effects, parameter_table, transmission, wave_limits
 
 __all__ = ["pack_lightcurves", "band_integrals",
@@ -44,6 +47,97 @@ CHUNK = 256    # targets per block of the band integrals (limits memory)
 
 # tables interpolated on the redshift grid, see tables.build_tables()
 _REDSHIFT_TABLES = ("F", "Fe", "V", "Ve", "CD")
+
+
+LN10_04 = -0.4 * np.log(10)
+EDGE_NODES = (0, 1, -2, -1)       # nodes of the first and last phase intervals
+
+# ================== #
+#                    #
+#   Bands            #
+#                    #
+# ================== #
+def get_bandpass(band):
+    """The ``sncosmo.Bandpass`` of a band: a registered name or an instance (as-is).
+
+    Parameters
+    ----------
+    band : str or sncosmo.Bandpass
+        Name of a sncosmo-registered bandpass, or a ``sncosmo.Bandpass``
+        instance (e.g. an effective bandpass built from a survey filterlib).
+
+    Returns
+    -------
+    sncosmo.Bandpass
+        The bandpass.
+    """
+    return band if isinstance(band, sncosmo.Bandpass) else sncosmo.get_bandpass(band)
+
+
+def bandpass_digest(bandpass):
+    """Short digest of the transmission of a bandpass (its cache identity)."""
+    return hashlib.sha1(np.asarray(bandpass.wave, dtype=np.float64).tobytes()
+                        + np.asarray(bandpass.trans, dtype=np.float64).tobytes()).hexdigest()[:16]
+
+def get_band_grids(bands, spacing=5.):
+    """Get the band integration grids (as ``sncosmo.Model.bandflux``).
+
+    Parameters
+    ----------
+    bands : list of str or sncosmo.Bandpass
+        Bandpasses: names of the sncosmo-registered bandpasses, or
+        ``sncosmo.Bandpass`` instances (e.g. effective bandpasses built
+        from a survey filterlib, see :func:`get_tables`).
+
+    spacing : float, optional
+        Wavelength step of the integration [A]. The default is 5.
+
+    Returns
+    -------
+    list of dict
+        One dict per band: 'bp' (the ``sncosmo.Bandpass``), 'wave' (observer
+        frame [A]), 'wgt' (wave x transmission) and 'base' (the integration
+        weight, wgt dwave / (hc zp_ab)).
+    """
+    ab = sncosmo.get_magsystem("ab")
+    band_grids = []
+    for band_ in bands:
+        bandpass = get_bandpass(band_)
+        wave, dwave = integration_grid(bandpass.minwave(), bandpass.maxwave(), spacing)
+        wgt = wave * bandpass(wave)
+        band_grids.append(dict(bp=bandpass, wave=wave, wgt=wgt,
+                               base=wgt * dwave / HC_ERG_AA / ab.zpbandflux(bandpass)))
+    return band_grids
+
+def pad_band_grids(band_grids):
+    """Pad the band integration grids to the same length (zero weight).
+
+    Parameters
+    ----------
+    band_grids : list of dict
+        Output of :func:`get_band_grids`.
+
+    Returns
+    -------
+    band_wave : numpy.ndarray
+        Wavelengths [A] (edge-padded), shape (nbands, nlambda).
+
+    band_base : numpy.ndarray
+        Integration weights (zero-padded), shape (nbands, nlambda).
+
+    band_wgt : numpy.ndarray
+        wave x transmission (zero-padded), shape (nbands, nlambda).
+
+    band_range : numpy.ndarray
+        Wavelength range of each band [A], shape (nbands, 2).
+    """
+    nlambda = max(len(grid_["wave"]) for grid_ in band_grids)
+    band_wave = np.array([np.pad(grid_["wave"], (0, nlambda - len(grid_["wave"])), mode="edge")
+                          for grid_ in band_grids])
+    band_base, band_wgt = (np.array([np.pad(grid_[key], (0, nlambda - len(grid_[key]))) for grid_ in band_grids])
+                           for key in ("base", "wgt"))
+    band_range = np.array([[grid_["bp"].minwave(), grid_["bp"].maxwave()] for grid_ in band_grids])
+    return band_wave, band_base, band_wgt, band_range
 
 
 # ================== #
