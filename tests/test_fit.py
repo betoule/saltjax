@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas
 import pytest
@@ -114,6 +116,19 @@ def test_valid_column(simulation):
     res = saltjax.fit.fit_salt(data, targets, modelcov=False)
     assert res["valid"].dtype == bool and res["valid"].all()
     assert np.isfinite(res[[f"{p}_err" for p in PARAMS]].to_numpy()).all()
+
+
+def test_without_uncertainties(simulation):
+    data, targets = simulation
+    ref = saltjax.fit.fit_salt(data, targets, modelcov=True)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        res = saltjax.fit.fit_salt(data, targets, modelcov=True, uncertainties=False)
+    assert not any("invalid covariance" in str(item.message) for item in record)
+    assert not res["valid"].any()
+    assert np.isnan(res[[f"{p}_err" for p in PARAMS]].to_numpy()).all()
+    np.testing.assert_allclose(res[PARAMS], ref.loc[res.index, PARAMS])
+    np.testing.assert_allclose(res["chi2"], ref.loc[res.index, "chi2"])
 
 
 def test_unregistered_source_needs_modeldir(simulation):

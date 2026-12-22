@@ -672,7 +672,7 @@ def get_cinv_pointwise(pt, model, theta=None, disjoint=True, nblocks=None):
 
 
 def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linear", f_scale=1.0,
-                                  sigma=None, base=None, free=None):
+                                  sigma=None, base=None, free=None, uncertainties=True):
     """Minimise r^T C^-1 r (or its robust counterpart) by Levenberg-Marquardt.
 
     Parameters
@@ -697,6 +697,10 @@ def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linea
         Full (4,) model theta holding the fixed parameters. The default is None.
     free : numpy.ndarray or None, optional
         Indices of the fitted parameters. The default is None (all four).
+    uncertainties : bool, optional
+        Compute the covariance as 2 x the inverse Hessian of the objective (as
+        Minuit HESSE). If False, skip the Hessian and return a NaN covariance.
+        The default is True.
 
     Returns
     -------
@@ -705,7 +709,8 @@ def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linea
     obj : jax.Array
         Objective (chi2 for `loss='linear'`) at `q`.
     cov_q : jax.Array
-        Covariance of `q` (2 x the inverse Hessian of the objective).
+        Covariance of `q` (2 x the inverse Hessian of the objective, or NaN if
+        `uncertainties` is False).
     """
     if loss != "linear" and sigma is None:
         raise ValueError("sigma is required when loss is not 'linear'")
@@ -748,12 +753,15 @@ def levenberg_marquardt_pointwise(q0, scale, pt, model, cinv, niter, loss="linea
                 jnp.where(better, obj_new, obj_)), None
 
     (q, _, obj_), _ = jax.lax.scan(step, (q0, 1e-3, obj(q0)), None, length=niter)
-    cov_q = 2. * jnp.linalg.inv(jax.hessian(obj)(q))         # as Minuit HESSE
+    if uncertainties:
+        cov_q = 2. * jnp.linalg.inv(jax.hessian(obj)(q))     # as Minuit HESSE
+    else:
+        cov_q = jnp.full((len(free), len(free)), jnp.nan, dtype=q.dtype)
     return q, obj_, cov_q
 
 
 def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter=20, niter_refit=10,
-                      nrefit=10, tol=0.1, loss="linear", f_scale=1.0, free=None):
+                      nrefit=10, tol=0.1, loss="linear", f_scale=1.0, free=None, uncertainties=True):
     """Fit one target, following ``sncosmo.fit_lc`` for the model covariance.
 
     Parameters
@@ -772,6 +780,11 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
         Robust loss and its tuning scale. The default is 'linear', 1.0.
     free : numpy.ndarray or None, optional
         Indices of the fitted parameters in (t0, x0, x1, c). The default is None.
+    uncertainties : bool, optional
+        Compute the covariance (see :func:`levenberg_marquardt_pointwise`). If
+        False, the covariance of the output is NaN. With model covariance, the
+        internal refit Hessian is still used for the convergence test. The
+        default is True.
 
     Returns
     -------
@@ -785,7 +798,8 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
     q = theta0[free] / scale
     q, obj, cov_q = levenberg_marquardt_pointwise(q, scale, pt, model,
                                                   get_cinv_pointwise(pt, model), niter, loss, f_scale,
-                                                  pt["err"], base=theta0, free=free)
+                                                  pt["err"], base=theta0, free=free,
+                                                  uncertainties=uncertainties)
     nrefit_done, converged = jnp.array(0), jnp.array(True)
 
     def theta_of(q_):
@@ -802,7 +816,8 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
                 sigma = jnp.sqrt(pt["err"] ** 2 + flux_ ** 2 * rvar_)
             q_new, obj_new, cov_new = levenberg_marquardt_pointwise(q, scale, pt, model, cinv,
                                                                     niter_refit, loss, f_scale, sigma,
-                                                                    base=theta0, free=free)
+                                                                    base=theta0, free=free,
+                                                                    uncertainties=True)
             moved_little = jnp.all(jnp.abs(q_new - q) / jnp.sqrt(jnp.diag(cov_new)) < tol)
             # `converged` is False on entry (the loop exits otherwise): the
             # wheres of the scan version collapse to the new values
@@ -815,9 +830,9 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
             lambda carry: ~carry[3] & (carry[4] < nrefit),
             refit, (q, obj, cov_q, jnp.array(False), nrefit_done))
 
+    cov_free = cov_q * jnp.outer(scale, scale) if uncertainties else jnp.full_like(cov_q, jnp.nan)
     out = dict(theta=theta_of(q),
-               cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))]
-                   .set(cov_q * jnp.outer(scale, scale)),
+               cov=jnp.zeros((4, 4)).at[np.ix_(np.asarray(free), np.asarray(free))].set(cov_free),
                ndof=jnp.sum(pt["mask"]) - len(free),
                converged=converged, nrefit=nrefit_done)
     if loss == "linear":
@@ -911,9 +926,10 @@ def initial_pointwise(theta_in, packed, smodel, nc,
 
 
 @partial(jax.jit, static_argnames=("smodel", "nc", "disjoint", "nblocks",
-                                   "modelcov", "nrefit", "loss", "f_scale", "free"))
+                                   "modelcov", "nrefit", "loss", "f_scale", "free", "uncertainties"))
 def fit_pointwise_batch(theta0, packed, smodel, nc, disjoint, nblocks,
-                        modelcov=True, nrefit=10, loss="linear", f_scale=1.0, free=None):
+                        modelcov=True, nrefit=10, loss="linear", f_scale=1.0, free=None,
+                        uncertainties=True):
     """Fit a batch of targets (vectorised :func:`fit_one_pointwise`).
 
     Parameters
@@ -934,6 +950,10 @@ def fit_pointwise_batch(theta0, packed, smodel, nc, disjoint, nblocks,
         Robust loss and its tuning scale. The default is 'linear', 1.0.
     free : tuple of int or None, optional
         Indices of the fitted parameters. The default is None (all four).
+    uncertainties : bool, optional
+        Compute the covariance (the Hessian of the objective). If False, the
+        output covariance is NaN; with model covariance, internal refit
+        Hessians are still used for convergence. The default is True.
 
     Returns
     -------
@@ -944,5 +964,5 @@ def fit_pointwise_batch(theta0, packed, smodel, nc, disjoint, nblocks,
     free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
     return jax.vmap(lambda theta_, pt_: fit_one_pointwise(theta_, pt_, model, disjoint, nblocks,
                                                           modelcov, 20, 10, nrefit, 0.1, loss, f_scale,
-                                                          free))(theta0, packed)
+                                                          free, uncertainties=uncertainties))(theta0, packed)
 

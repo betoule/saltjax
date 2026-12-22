@@ -37,9 +37,6 @@ steps, to check or reproduce a fit.
    fit.select_fittable
    fit.get_initial_theta
    fit.get_bucket_length
-   fit.get_batches
-   fit.fit_batches
-   fit.get_results_table
    fit.check_results
 
 Robust losses (``saltjax.robust``): the ``loss=`` option of the SALT fit, the
@@ -53,45 +50,34 @@ IRLS weight ``w(z) = rho(z) / z^2`` of each standardized residual (see
    robust.get_loss
    robust.LOSSES
 
-The building blocks below live in their submodules (e.g.
-``saltjax.tables.build_tables``). You do not need them to fit lightcurves, but
-they let you check or reproduce each step of the fit (see
+The building blocks below live in their submodules. You do not need them to fit
+lightcurves, but they let you check or reproduce each step of the fit (see
 :doc:`/how_it_works`).
 
-Model tables (``saltjax.tables``)
----------------------------------
+SALT surfaces and pointwise model (``saltjax.fitter`` and ``saltjax.data``)
+--------------------------------------------------------------------------------
 
-SALT2 / SALT3 surfaces, band integration grids, and the model covariance tabulated on a
-redshift grid.
-
-.. autosummary::
-   :toctree: generated/
-   :nosignatures:
-
-   tables.build_tables
-   tables.get_tables
-   tables.get_salt_source
-
-The steps of :func:`~tables.build_tables`, the SALT surfaces, and the cache.
+SALT2 / SALT3 surfaces, per-target band integrals, and the compiled pointwise
+model. No upstream model or covariance tables are required.
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   tables.Surface
-   tables.load_surfaces
-   tables.check_surface_grids
-   tables.get_modeldir
-   tables.get_band_grids
-   tables.get_bandpass
-   tables.bandpass_digest
-   tables.band_key
-   tables.get_max_colorlaw_deviation
-   tables.get_ncolor_terms
-   tables.get_covariance_tables
-   tables.pad_band_grids
-   tables.clear_cache
-   tables.cache_info
+   fitter.Surface
+   fitter.load_surfaces
+   fitter.check_surface_grids
+   fitter.get_salt_source
+   fitter.get_modeldir
+   fitter.get_static_model
+   fitter.make_pointwise_model
+   fitter.get_cinv_pointwise
+   data.build_point_data
+   data.get_bandpass
+   data.bandpass_digest
+   data.get_band_grids
+   data.pad_band_grids
+   data.get_ncolor_terms
 
 Effects (``saltjax.effects``)
 -----------------------------
@@ -111,26 +97,12 @@ Propagation effects (dust), as in ``sncosmo.Model`` (see :doc:`/examples/dust`).
 Data (``saltjax.data``)
 -----------------------
 
-Pack lightcurves into arrays, with the band integrals of each target.
+Pack lightcurves into arrays and build the per-target pointwise data.
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   data.pack_lightcurves
-   data.band_integrals
-
-The steps of :func:`~data.pack_lightcurves` and :func:`~data.band_integrals`, to
-check or plot intermediate products.
-
-.. autosummary::
-   :toctree: generated/
-   :nosignatures:
-
-   data.get_colorlaw_terms
-   data.get_band_integrand
-   data.get_wavelength_kernels
-   data.project_surfaces
    data.get_time_key
    data.check_magsys
    data.get_target_position
@@ -138,24 +110,18 @@ check or plot intermediate products.
    data.select_phase_range
    data.get_lightcurve_slots
    data.get_lightcurve_arrays
-   data.get_redshift_tables
 
-Model (``saltjax.model`` and ``saltjax.kernel``)
-------------------------------------------------
+Interpolation kernel (``saltjax.kernel``)
+-----------------------------------------
 
-Evaluate the model (fluxes and model covariance) of a target in JAX.
+The Keys interpolation kernel used for the SALT surfaces.
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   model.get_model_functions
-   model.phase_grids
-   model.interpolate_phase
-   model.bandflux
-   model.rvar_and_cdisp
-   kernel.kernel_weights
    kernel.keys_kernel
+   kernel.kernel_weights
 
 Low-level fitter (``saltjax.fitter``)
 -------------------------------------
@@ -166,23 +132,22 @@ The compiled, batched functions used by :func:`~fit.fit_salt`.
    :toctree: generated/
    :nosignatures:
 
-   fitter.fit_batch
-   fitter.initial_batch
+   fitter.fit_pointwise_batch
+   fitter.initial_pointwise
    fitter.compile_all
    fitter.get_compiled
    fitter.enable_x64
    fitter.clear_cache
    fitter.get_ncompiled
 
-Fit of a single target (traced and compiled by :func:`~fitter.fit_batch`).
+Fit of a single target (traced and compiled by :func:`~fitter.fit_pointwise_batch`).
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   fitter.fit_one
-   fitter.levenberg_marquardt
-   fitter.get_cinv_operator
+   fitter.fit_one_pointwise
+   fitter.levenberg_marquardt_pointwise
 
 Time-series templates (``saltjax.timeseries``)
 -----------------------------------------------

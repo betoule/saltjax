@@ -219,7 +219,6 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     ntargets = len(z)
     z = np.asarray(z, float)
     a = 1. / (1. + z)
-    npts = len(position)
 
     # lightcurves (padded), and the label of each point
     slot, npoints = get_lightcurve_slots(position, pad_to=pad_to)
@@ -491,7 +490,7 @@ def _shifted_wave_eff_(a_rows, bandpass):
 
 
 def _fold_(idx, weights, P, lo, nnodes):
-    """Fold the integrands onto the surface wavelength nodes, per point.
+    """Fold the integrands onto the surface wavelength nodes, per row.
 
     ``out[i, node - lo[i]] = sum_lambda weights[i, lambda, node] P[i, lambda]``,
     as one sparse matrix product for the whole batch (each wavelength only
@@ -500,18 +499,18 @@ def _fold_(idx, weights, P, lo, nnodes):
     Parameters
     ----------
     idx, weights : numpy.ndarray
-        Wavelength interpolation kernel, shape (npts, nlambda, 4).
+        Wavelength interpolation kernel, shape (nrows, nlambda, 4).
     P : numpy.ndarray
-        Integrands, shape (npts, nlambda, ncolor).
+        Integrands, shape (nrows, nlambda, ncolor).
     lo : numpy.ndarray
-        First surface node of each point, shape (npts,).
+        First surface node of each row, shape (nrows,).
     nnodes : int
         Node span (zero-padded).
 
     Returns
     -------
     numpy.ndarray
-        Folded weights, shape (npts, nnodes, ncolor).
+        Folded weights, shape (nrows, nnodes, ncolor).
     """
     npts, nlambda, ncolor = P.shape
     point_ = np.arange(npts)[:, None, None]
