@@ -1,5 +1,3 @@
-import warnings
-
 import numpy as np
 import pandas
 import jax.numpy as jnp
@@ -237,19 +235,6 @@ def test_fit_inputs_are_equivalent(source, simulation):
     for kwargs in [dict(source=template), dict(source=source, guess="truth")]:
         res = timeseries.fit_timeseries(data, targets, **kwargs)
         np.testing.assert_allclose(res[["t0", "amplitude"]], ref[["t0", "amplitude"]], rtol=1e-6)
-
-
-def test_fit_without_uncertainties(source, simulation):
-    data, targets = simulation
-    ref = timeseries.fit_timeseries(data, targets, source=source)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        res = timeseries.fit_timeseries(data, targets, source=source, uncertainties=False)
-    assert not any("invalid covariance" in str(item.message) for item in record)
-    assert not res["valid"].any()
-    assert np.isnan(res[["t0_err", "amplitude_err"]].to_numpy()).all()
-    np.testing.assert_allclose(res[["t0", "amplitude"]], ref[["t0", "amplitude"]])
-    np.testing.assert_allclose(res["chi2"], ref["chi2"])
 
 
 def test_fit_warns_and_raises(source, simulation):

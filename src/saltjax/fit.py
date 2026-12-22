@@ -44,7 +44,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
                      effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
                      c_max=1.5, spacing=5., batch_points=2048, minsnr=5., nrefit=10,
                      loss="linear", f_scale=1.0, vary=None, bandpasses=None,
-                     time_key=None, progress_bar=False, verbose=False, uncertainties=True):
+                     time_key=None, progress_bar=False, verbose=False):
     """Fit a SALT model on many lightcurves at once, without any upstream table.
 
     Reproduces ``sncosmo.fit_lc``, designed for surveys where each SN has its
@@ -100,14 +100,6 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
         Display a progress bar (requires tqdm). The default is False.
     verbose : bool, optional
         Print progress information. The default is False.
-    uncertainties : bool, optional
-        Compute the parameter covariance and errors (2 x the inverse Hessian
-        of the objective at the best fit, as Minuit HESSE). If False, skip the
-        output Hessian: the fitted-parameter `*_err` and `cov_*` columns are
-        NaN and `valid` is False. With `modelcov=True`, internal refit
-        Hessians are still computed to preserve the refit convergence test.
-        The default is True.
-
     Returns
     -------
     pandas.DataFrame
@@ -224,7 +216,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
                                free=free)
             fit_static = dict(smodel=static["key"], nc=pd["nc"],
                               disjoint=pd["disjoint"], nblocks=pd["nbands"], modelcov=modelcov, nrefit=nrefit,
-                              loss=loss, f_scale=f_scale, free=free, uncertainties=uncertainties)
+                              loss=loss, f_scale=f_scale, free=free)
             tasks.append((initial_pointwise, (theta_batch, packed), init_static))
             tasks.append((fit_pointwise_batch, (theta_batch, packed), fit_static))
             if verbose:
@@ -253,7 +245,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
 
     results = _get_results_(out, z, parameter_table(effects, index=truth.index), indexes, free=free)
     results.index.name = targets.index.name
-    check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit, uncertainties=uncertainties)
+    check_results(results, c_max=c_max, modelcov=modelcov, nrefit=nrefit)
     return results
 
 
@@ -554,7 +546,7 @@ def get_bucket_length(npoints, base=LENGTH_BASE, minimum=LENGTH_MIN):
     return length
 
 
-def check_results(results, c_max=1.5, modelcov=True, nrefit=10, uncertainties=True):
+def check_results(results, c_max=1.5, modelcov=True, nrefit=10):
     """Warn about invalid, out-of-range or non-converged fits.
 
     Parameters
@@ -572,17 +564,12 @@ def check_results(results, c_max=1.5, modelcov=True, nrefit=10, uncertainties=Tr
     nrefit : int, optional
         Maximum number of refits (for the message). The default is 10.
 
-    uncertainties : bool, optional
-        Whether the covariance and errors were computed (if False, `valid`
-        is False by design and no covariance warning is issued). The default
-        is True.
-
     Warns
     -----
     UserWarning
         For each kind of problem found.
     """
-    if uncertainties and not results["valid"].all():
+    if not results["valid"].all():
         warnings.warn(f"{(~results['valid']).sum()} fits have an invalid covariance "
                       "(errors set to NaN, see the 'valid' column)")
     if (results["c"].abs() > c_max).any():

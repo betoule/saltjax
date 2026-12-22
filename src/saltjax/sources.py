@@ -104,7 +104,7 @@ def fit_lc(data, targets, source="salt2", version=None, **kwargs):
         Options of the fitter of the source family. Common to both: `indexes`,
         `phase_range`, `guess`, `effects`, `effect_names`, `effect_frames`,
         `mwebv_key`, `mw_r_v`, `batch_points`, `minsnr`, `time_key`,
-        `progress_bar`, `uncertainties`. SALT only: e.g. `modelcov`, `c_max`, `nrefit`, `loss`,
+        `progress_bar`. SALT only: e.g. `modelcov`, `c_max`, `nrefit`, `loss`,
         `f_scale`, `vary`, `bandpasses`.
         Time series only: `t0_offsets`, `niter`. See :func:`saltjax.fit.fit_salt`
         and :func:`saltjax.timeseries.fit_timeseries` (also for the defaults,
@@ -115,9 +115,7 @@ def fit_lc(data, targets, source="salt2", version=None, **kwargs):
     pandas.DataFrame
         One row per fitted target: the fitted parameters (t0, x0, x1, c for
         SALT; t0, amplitude for time series), their errors and covariance,
-        z, the fixed effect parameters, chi2, ndof and valid. With
-        ``uncertainties=False``, fitted-parameter errors and covariances are
-        NaN and ``valid`` is False.
+        z, the fixed effect parameters, chi2, ndof and valid.
 
     Raises
     ------

@@ -742,7 +742,7 @@ def timeseries_bandflux(theta, packed, phase_spline):
 #   Fit (JAX)        #
 #                    #
 # ================== #
-def fit_timeseries_one(theta0, packed, phase_spline, niter=20, uncertainties=True):
+def fit_timeseries_one(theta0, packed, phase_spline, niter=20):
     """Fit (t0, amplitude) of one target by Levenberg-Marquardt.
 
     It is traced and compiled by :func:`fit_timeseries_batch`; calling it
@@ -762,16 +762,11 @@ def fit_timeseries_one(theta0, packed, phase_spline, niter=20, uncertainties=Tru
     niter : int, optional
         Number of iterations (fixed, for the JIT). The default is 20.
 
-    uncertainties : bool, optional
-        Compute the covariance as 2 x the inverse Hessian of the chi2 (as
-        Minuit HESSE). If False, skip the Hessian and return a NaN covariance.
-        The default is True.
-
     Returns
     -------
     dict
-        theta, cov (2 x the inverse Hessian of the chi2, as Minuit HESSE, or
-        NaN if `uncertainties` is False), chi2 and ndof.
+        theta, cov (2 x the inverse Hessian of the chi2, as Minuit HESSE),
+        chi2 and ndof.
     """
     scale = jnp.array([1., theta0[1]])                      # amplitude rescaled to ~1
     inverse_variance = packed["mask"] / packed["err"] ** 2
@@ -798,14 +793,13 @@ def fit_timeseries_one(theta0, packed, phase_spline, niter=20, uncertainties=Tru
 
     q0 = theta0 / scale
     (q, _, chi2_), _ = jax.lax.scan(step, (q0, 1e-3, chi2(q0)), None, length=niter)
-    cov_q = 2. * jnp.linalg.inv(jax.hessian(chi2)(q)) if uncertainties \
-        else jnp.full((len(PARAMS), len(PARAMS)), jnp.nan, dtype=q.dtype)
+    cov_q = 2. * jnp.linalg.inv(jax.hessian(chi2)(q))
     return dict(theta=q * scale, cov=cov_q * jnp.outer(scale, scale), chi2=chi2_,
                 ndof=jnp.sum(packed["mask"]) - len(PARAMS))
 
 
-@partial(jax.jit, static_argnames=("phase_spline", "niter", "uncertainties"))
-def fit_timeseries_batch(theta0, packed, phase_spline, niter=20, uncertainties=True):
+@partial(jax.jit, static_argnames=("phase_spline", "niter"))
+def fit_timeseries_batch(theta0, packed, phase_spline, niter=20):
     """Fit a batch of targets (vectorised :func:`fit_timeseries_one`).
 
     Parameters
@@ -822,17 +816,13 @@ def fit_timeseries_batch(theta0, packed, phase_spline, niter=20, uncertainties=T
     niter : int, optional
         Number of Levenberg-Marquardt iterations. The default is 20.
 
-    uncertainties : bool, optional
-        Compute the covariance (the Hessian of the chi2). If False, skip the
-        Hessian and return NaN covariances. The default is True.
-
     Returns
     -------
     dict
         theta, cov, chi2 and ndof, one entry per target.
     """
-    return jax.vmap(lambda theta_, packed_: fit_timeseries_one(
-        theta_, packed_, phase_spline, niter, uncertainties=uncertainties))(theta0, packed)
+    return jax.vmap(lambda theta_, packed_: fit_timeseries_one(theta_, packed_, phase_spline, niter)
+                    )(theta0, packed)
 
 
 @partial(jax.jit, static_argnames=("phase_spline", "t0_offsets"))
@@ -890,8 +880,7 @@ def initial_timeseries_batch(packed, t0_in, phase_spline, t0_offsets=(0.,)):
 def fit_timeseries(data, targets, source="hsiao", version=None, indexes=None, phase_range=None,
                    guess="data", t0_offsets=None,
                    effects=None, effect_names=None, effect_frames=None, mwebv_key="mwebv", mw_r_v=3.1,
-                   batch_points=2048, minsnr=5., niter=20, time_key=None, progress_bar=False,
-                   uncertainties=True):
+                   batch_points=2048, minsnr=5., niter=20, time_key=None, progress_bar=False):
     """Fit a time-series template on many lightcurves at once, reproducing ``sncosmo.fit_lc``.
 
     Fits (t0, amplitude) of an ``sncosmo.TimeSeriesSource`` (e.g. 'hsiao',
@@ -975,12 +964,6 @@ def fit_timeseries(data, targets, source="hsiao", version=None, indexes=None, ph
     progress_bar : bool, optional
         Display a progress bar (requires tqdm). The default is False.
 
-    uncertainties : bool, optional
-        Compute the parameter covariance and errors (2 x the inverse Hessian
-        of the chi2 at the best fit, as Minuit HESSE). If False, skip the
-        Hessian: the covariance and error columns are NaN and `valid` is
-        False. The default is True.
-
     Returns
     -------
     pandas.DataFrame
@@ -1003,8 +986,7 @@ def fit_timeseries(data, targets, source="hsiao", version=None, indexes=None, ph
     -----
     UserWarning
         If points are dropped (band out of the template range), targets are
-        not fitted, or fits have an invalid covariance when
-        ``uncertainties=True``.
+        not fitted, or fits have an invalid covariance.
 
     See Also
     --------
@@ -1033,13 +1015,13 @@ def fit_timeseries(data, targets, source="hsiao", version=None, indexes=None, ph
             t0_offsets = get_t0_offsets(template, guess=guess)
         batches = get_timeseries_batches(packed, t0_in, fittable, batch_points=batch_points)
         out = fit_timeseries_batches(batches, template.phase_spline, t0_offsets=tuple(t0_offsets),
-                                     niter=niter, progress_bar=progress_bar, uncertainties=uncertainties)
+                                     niter=niter, progress_bar=progress_bar)
 
     if not out:
         return pandas.DataFrame(columns=PARAMS)
 
     results = get_results_table(out, packed, indexes, index_name=targets.index.name)
-    if uncertainties and not results["valid"].all():
+    if not results["valid"].all():
         warnings.warn(f"{(~results['valid']).sum()} fits have an invalid covariance "
                       "(errors set to NaN, see the 'valid' column)")
     return results
@@ -1203,8 +1185,7 @@ def get_timeseries_batches(packed, t0_in, fittable, batch_points=2048):
     return batches
 
 
-def fit_timeseries_batches(batches, phase_spline, t0_offsets=(0.,), niter=20, progress_bar=False,
-                           uncertainties=True):
+def fit_timeseries_batches(batches, phase_spline, t0_offsets=(0.,), niter=20, progress_bar=False):
     """Compile (in parallel, once per shape) and run the fit of each batch.
 
     Parameters
@@ -1225,10 +1206,6 @@ def fit_timeseries_batches(batches, phase_spline, t0_offsets=(0.,), niter=20, pr
     progress_bar : bool, optional
         Display a progress bar (requires tqdm). The default is False.
 
-    uncertainties : bool, optional
-        Compute the covariance (the Hessian of the chi2). If False, skip the
-        Hessian and return NaN covariances. The default is True.
-
     Returns
     -------
     dict
@@ -1237,7 +1214,7 @@ def fit_timeseries_batches(batches, phase_spline, t0_offsets=(0.,), niter=20, pr
         is no batch.
     """
     init_static = dict(phase_spline=phase_spline, t0_offsets=t0_offsets)
-    fit_static = dict(phase_spline=phase_spline, niter=niter, uncertainties=uncertainties)
+    fit_static = dict(phase_spline=phase_spline, niter=niter)
 
     pbar = None
     if progress_bar:

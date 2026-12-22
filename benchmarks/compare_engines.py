@@ -223,7 +223,7 @@ def install_compile_timer(fit_module):
     return state
 
 
-def run_saltjax(payload, engine, uncertainties, warm_runs):
+def run_saltjax(payload, warm_runs):
     import saltjax
     import saltjax.fit as fit_module
     from saltjax import fitter
@@ -238,8 +238,6 @@ def run_saltjax(payload, engine, uncertainties, warm_runs):
         "phase_range": PHASE_RANGE,
         "guess": "truth",
     }
-    if engine == "pointwise":
-        kwargs["uncertainties"] = uncertainties
     timer = install_compile_timer(fit_module)
     if grid is None:
         start = time.perf_counter()
@@ -361,13 +359,11 @@ def worker(args):
     if args.engine == "sncosmo":
         result = run_sncosmo(payload, args.warm_runs)
     else:
-        uncertainties = args.uncertainties == "true"
-        result = run_saltjax(payload, args.engine, uncertainties, args.warm_runs)
+        result = run_saltjax(payload, args.warm_runs)
     result.update(
         {
             "case": args.case,
             "engine": args.engine,
-            "uncertainties": args.uncertainties if args.engine == "pointwise" else None,
         }
     )
     args.output.write_text(json.dumps(result, indent=2, allow_nan=True) + "\n")
@@ -378,15 +374,10 @@ def run_all(args):
     for case in args.cases:
         if not (args.workdir / f"{case}.pkl").exists():
             prepare_case(case, args.workdir)
-    configs = []
-    for case in args.cases:
-        for engine in args.engines:
-            modes = [None] if engine != "pointwise" else ["true", "false"]
-            for mode in modes:
-                configs.append((case, engine, mode))
+    configs = [(case, engine) for case in args.cases for engine in args.engines]
     results = []
-    for case, engine, mode in configs:
-        name = f"{case}__{engine}__{mode or 'default'}"
+    for case, engine in configs:
+        name = f"{case}__{engine}"
         output = args.workdir / f"{name}.json"
         log = args.workdir / f"{name}.log"
         command = [
@@ -404,8 +395,6 @@ def run_all(args):
             "--warm-runs",
             str(args.warm_runs),
         ]
-        if mode is not None:
-            command.extend(["--uncertainties", mode])
         env = os.environ.copy()
         if engine == "baseline":
             env["PYTHONPATH"] = str(args.baseline_src)
@@ -444,7 +433,6 @@ def main():
     worker_parser = subparsers.add_parser("worker")
     worker_parser.add_argument("--case", choices=CASES, required=True)
     worker_parser.add_argument("--engine", choices=ENGINES, required=True)
-    worker_parser.add_argument("--uncertainties", choices=["true", "false"], default="true")
     worker_parser.add_argument("--workdir", type=Path, required=True)
     worker_parser.add_argument("--output", type=Path, required=True)
     worker_parser.add_argument("--warm-runs", type=int, default=2)

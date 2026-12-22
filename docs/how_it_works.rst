@@ -129,11 +129,8 @@ coarse grid in (:math:`t_0`, :math:`c`) around the highest-S/N point, with
 :math:`x_0` solved linearly.
 
 **Errors.**
-By default, the errors are :math:`2H^{-1}`, with :math:`H` the exact Hessian of the
-:math:`\chi^2`, as with Minuit's HESSE in sncosmo. With ``uncertainties=False``, the
-returned covariance and error columns are NaN and ``valid`` is False, avoiding the
-output Hessian. With ``modelcov=True``, internal refit Hessians are still needed to
-preserve the convergence test.
+The errors are :math:`2H^{-1}`, with :math:`H` the exact Hessian of the
+:math:`\chi^2`, as with Minuit's HESSE in sncosmo.
 
 Speed
 -----
