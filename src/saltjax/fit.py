@@ -1,10 +1,10 @@
 """Batched SALT2 / SALT3 fit of many lightcurves.
 
 :func:`fit_salt` is the SALT2 / SALT3 fitter called by :func:`saltjax.fit_lc`
-for a SALT source, without any upstream table (the band integrals are built
-per point). Its steps are also available on their own, to check or reproduce
-a fit: :func:`select_fittable`, :func:`get_initial_theta`,
-:func:`get_bucket_length` and :func:`check_results`.
+for a SALT source, without any upstream table (the band integrals at the
+surface phase nodes are built per call). Its steps are also available on their
+own, to check or reproduce a fit: :func:`select_fittable`,
+:func:`get_initial_theta`, :func:`get_bucket_length` and :func:`check_results`.
 """
 
 import warnings
@@ -49,7 +49,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
 
     Reproduces ``sncosmo.fit_lc``, designed for surveys where each SN has its
     own effective bandpasses: nothing is tabulated per band or per redshift --
-    the band integrals are built per point
+    the band integrals at the surface phase nodes are built per call
     (:func:`saltjax.data.build_point_data`) -- and the compiled kernel only
     depends on the source and on the batch shapes.
 
@@ -199,7 +199,7 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
                                   static, eff_batch, time_key=time_key, pad_to=length_)
             theta_batch = jnp.asarray(theta_in[sel])
             packed = {key_: jnp.asarray(value_) for key_, value_ in pd.items()
-                      if key_ not in ("nnodes", "nnodes0", "nc", "disjoint", "nbands")}
+                      if key_ not in ("nc", "disjoint", "nbands")}
             prepared.append((length_, sel, theta_batch, packed, pd))
 
         pbar = None
@@ -210,18 +210,18 @@ def fit_salt(data, targets, indexes=None, modelcov=True, phase_range=[-10, 40],
 
         tasks = []
         for length_, sel, theta_batch, packed, pd in prepared:
-            init_static = dict(smodel=static["key"], nnodes=pd["nnodes"], nnodes0=pd["nnodes0"], nc=pd["nc"],
+            init_static = dict(smodel=static["key"], nc=pd["nc"],
                                t0_offsets=tuple(scan["t0_offsets"]),
                                c_values=tuple(scan["c_values"]) if "c_values" in scan else None,
                                free=free)
-            fit_static = dict(smodel=static["key"], nnodes=pd["nnodes"], nnodes0=pd["nnodes0"], nc=pd["nc"],
+            fit_static = dict(smodel=static["key"], nc=pd["nc"],
                               disjoint=pd["disjoint"], nblocks=pd["nbands"], modelcov=modelcov, nrefit=nrefit,
                               loss=loss, f_scale=f_scale, free=free)
             tasks.append((initial_pointwise, (theta_batch, packed), init_static))
             tasks.append((fit_pointwise_batch, (theta_batch, packed), fit_static))
             if verbose:
                 print(f"batch: {len(sel)} targets with <= {length_} points, "
-                      f"nc={pd['nc']}, nnodes={pd['nnodes']}/{pd['nnodes0']}, disjoint={pd['disjoint']}")
+                      f"nc={pd['nc']}, disjoint={pd['disjoint']}")
         compile_all(tasks)
         if pbar is not None:
             pbar.set_description("fitting")
@@ -380,10 +380,10 @@ def residual_weights(data, results, targets, source="salt2", version=None, model
 
         pd = build_point_data(points, position, z, labels, bandpasses, static, eff,
                               time_key=time_key_, pad_to=16)
-        model = make_pointwise_model(static, pd["nnodes"], pd["nnodes0"], pd["nc"])
+        model = make_pointwise_model(static, pd["nc"])
         theta = jnp.asarray(results.loc[indexes, PARAMS].to_numpy(float))
         packed = {key_: pd[key_] for key_ in pd
-                  if key_ not in ("nnodes", "nnodes0", "nc", "disjoint", "nbands")}
+                  if key_ not in ("nc", "disjoint", "nbands")}
 
         def one(theta_, pt_):
             flux, rvar, _ = model(theta_, pt_)

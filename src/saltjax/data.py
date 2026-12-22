@@ -1,9 +1,10 @@
-"""Per-point data of the SALT fit: bandpass grids, effects, color law and folds.
+"""Per-point data of the SALT fit: bandpass grids, effects, color law and band integrals.
 
 :func:`build_point_data` integrates the SALT surfaces and the effects transmission
-over each lightcurve point (its bandpass at its redshift), and folds the integrands
-onto the surface wavelength nodes -- without any upstream table: the results depend
-only on the points, the surfaces and the effects.
+over each lightcurve point (its bandpass at its redshift), and contracts the surfaces
+with the integrands at the surface phase nodes -- without any upstream table: the
+results depend only on the points, the surfaces and the effects. The compiled model
+then only interpolates these band integrals in phase, at every model evaluation.
 
 The band and lightcurve helpers are also available on their own, to check or plot
 intermediate products: :func:`get_band_grids`, :func:`pad_band_grids`,
@@ -170,9 +171,11 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     no table): the band integration grids (the flux grid of each bandpass,
     scaled by the redshift of the target; the shifted grid of the model
     variance, as ``sncosmo``), the transmission of the effects, the color-law
-    terms, and their fold onto the surface wavelength nodes. The results
-    depend only on the points, the surfaces and the effects -- never on the
-    number of bands or on the size of the survey.
+    terms, and the band integrals of the surfaces at their phase nodes (the
+    integrands are folded onto the surface wavelength nodes, then contracted
+    with the surfaces, once per (target, band) group -- points of a group
+    share their grids). The results depend only on the points, the surfaces
+    and the effects -- never on the number of bands or on the size of the survey.
 
     Parameters
     ----------
@@ -202,11 +205,14 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     dict
         Packed arrays (one row per target; padded points are zero): the
         lightcurves ('t', 'flux', 'err', 'zpn', 'mask'), the per-point model
-        data ('z', 'CLb', 'lo', 'G', 'Ge', 'lo0', 'G0', 'Ge0', 'Vnrm',
-        'Vcol', 'Vecol', 'CD', 'blockid', 'bandid'), plus the meta entries 'nnodes'
-        and 'nnodes0' (node spans of the flux / variance integrals), 'nc'
-        (number of color terms), 'disjoint' (True when each covariance block
-        belongs to a single target) and 'nbands' (number of labels).
+        data ('z', 'CLb', 'Vnrm', 'Vcol', 'Vecol', 'CD', 'blockid', 'bandid'),
+        and the band integrals at the surface phase nodes: 'B' (flux integrals,
+        shape (npoints, 2, nphase, nc)), 'Be' (edge phase nodes, linear
+        wavelength fold, shape (npoints, 2, 4, nc)), 'B0' and 'B0e' (model
+        variance integrals, shapes (npoints, 2, nphase) and (npoints, 2, 4)),
+        plus the meta entries 'nc' (number of color terms), 'disjoint' (True
+        when each covariance block belongs to a single target) and 'nbands'
+        (number of labels).
     """
     ntargets = len(z)
     z = np.asarray(z, float)
@@ -320,15 +326,43 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     pairs = np.unique(blockid * ntargets + position)
     disjoint = bool(np.all(np.bincount(pairs // ntargets, minlength=len(digests)) <= 1))
 
+    # band integrals at the surface phase nodes: contract the surfaces with the
+    # folds once per (target, band) group (points of a group share their grids,
+    # hence their fold), so the compiled model only interpolates in phase and
+    # never reads the wavelength-node folds at evaluation time
+    M = static["M"]                                   # (2, nphase, nwave)
+    nphase, nwave = M.shape[1], M.shape[2]
+    M_edge = M[:, np.asarray(static["edge_m"])]       # (2, 4, nwave)
+    B = np.zeros((npts, 2, nphase, nc))
+    Be = np.zeros((npts, 2, 4, nc))
+    B0 = np.zeros((npts, 2, nphase))
+    B0e = np.zeros((npts, 2, 4))
+    if npts:
+        node = np.clip(lo[:, None] + np.arange(nnodes), 0, nwave - 1)     # (npts, nnodes)
+        node0 = np.clip(lo0[:, None] + np.arange(nnodes0), 0, nwave - 1)
+        _, group_of_point = np.unique(position * len(labels) + label_of_point,
+                                      return_inverse=True)
+        for group in range(group_of_point.max() + 1):
+            pts = np.flatnonzero(group_of_point == group)
+            i0 = pts[0]                               # representative of the group
+            Mg = M[:, :, node[i0]]                    # (2, nphase, nnodes)
+            B[pts] = np.matmul(Mg, G[i0][None])       # (2, nphase, nc)
+            Mge = M_edge[:, :, node[i0]]              # (2, 4, nnodes)
+            Be[pts] = np.matmul(Mge, Ge[i0][None])    # (2, 4, nc)
+            Mg0 = M[:, :, node0[i0]]                  # (2, nphase, nnodes0)
+            B0[pts] = np.matmul(Mg0, G0[i0][None, :, None])[:, :, 0]    # (2, nphase)
+            Mge0 = M_edge[:, :, node0[i0]]            # (2, 4, nnodes0)
+            B0e[pts] = np.matmul(Mge0, Ge0[i0][None, :, None])[:, :, 0]  # (2, 4)
+
     # scatter to the padded (ntargets, npoints, ...) arrays
     out = {key_: lightcurves[key_] for key_ in ("t", "flux", "err", "zpn", "mask")}
-    for key_, value_ in dict(z=z[position], CLb=CLb, lo=lo, lo0=lo0,
-                             CD=CD, blockid=blockid, bandid=label_of_point).items():
+    for key_, value_ in dict(z=z[position], CLb=CLb, CD=CD, blockid=blockid,
+                             bandid=label_of_point).items():
         out[key_] = _pad1d_(value_, position, slot, ntargets, npoints)
-    for key_, value_ in dict(G=G, Ge=Ge, G0=G0, Ge0=Ge0, Vcol=Vcol, Vecol=Vecol).items():
+    for key_, value_ in dict(B=B, Be=Be, B0=B0, B0e=B0e, Vcol=Vcol, Vecol=Vecol).items():
         out[key_] = _padnd_(value_, position, slot, ntargets, npoints)
     out["Vnrm"] = _padnd_(Vnrm, position, slot, ntargets, npoints, fill=1.)   # padded points: unused
-    out.update(nnodes=nnodes, nnodes0=nnodes0, nc=nc, disjoint=disjoint, nbands=len(labels))
+    out.update(nc=nc, disjoint=disjoint, nbands=len(labels))
     return out
 
 

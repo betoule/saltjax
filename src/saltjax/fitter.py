@@ -509,12 +509,15 @@ def get_static_model(source="salt2", version=None, modeldir=None, c_max=1.5, spa
     return static
 
 
-def make_pointwise_model(static, nnodes, nnodes0, nc):
+def make_pointwise_model(static, nc):
     """Get the compiled kernel of the pointwise model.
 
     The closure holds the surfaces as constants: the compiled function only
-    depends on the source (fixed shapes) and on the batch shapes `nnodes`,
-    `nnodes0` and `nc` -- never on the bandpasses or on the survey.
+    depends on the source (fixed shapes) and on the number of color terms `nc`
+    -- never on the bandpasses or on the survey. The band integrals of the
+    surfaces at their phase nodes are precomputed per call
+    (:func:`saltjax.data.build_point_data`): each evaluation only interpolates
+    them in phase, with no wavelength dimension.
 
     A fresh closure is built at each call and must not be reused across
     compilations: tracing a closure created while lowering another computation
@@ -525,8 +528,6 @@ def make_pointwise_model(static, nnodes, nnodes0, nc):
     ----------
     static : dict
         Output of :func:`get_static_model`.
-    nnodes, nnodes0 : int
-        Node spans of the flux / variance integrals (see :func:`saltjax.data.build_point_data`).
     nc : int
         Number of color terms.
 
@@ -537,16 +538,11 @@ def make_pointwise_model(static, nnodes, nnodes0, nc):
         ``theta = (t0, x0, x1, c)`` and the per-target arrays `pt` (one target
         of :func:`saltjax.data.build_point_data`).
     """
-    with enable_x64(True):        # the surfaces are kept in float64
-        M = jnp.asarray(static["M"])                          # (2, nphase, nwave)
-        M_edge = M[:, np.asarray(static["edge_m"])]           # (2, 4, nwave)
     phM = static["phM"]
     phase0, dphase, nphase = float(phM[0]), float(phM[1] - phM[0]), len(phM)
     phV = static["phV"]
     phase0v, dphasev, nphasev = float(phV[0]), float(phV[1] - phV[0]), len(phV)
-    nwave = M.shape[2]
     relative_var = static["relative_var"]
-    nodes, nodes0 = jnp.arange(nnodes), jnp.arange(nnodes0)
     powers = jnp.arange(nc)
 
     def model(theta, pt):
@@ -560,28 +556,20 @@ def make_pointwise_model(static, nnodes, nnodes0, nc):
         idxv, wv = kernel_weights((phase - phase0v) / dphasev, nphasev, xp=jnp)
         first_v, last_v = idxv[:, 1] == 0, idxv[:, 1] == nphasev - 2
 
-        # surfaces at the (phase, wavelength) nodes of each point
-        node = jnp.clip(pt["lo"][:, None] + nodes, 0, nwave - 1)
-        M4 = M[:, idxph[:, :, None], node[:, None, :]]       # (2, n, 4, nnodes)
-        Me = M_edge[:, :, node.ravel()].reshape(2, 4, len(phase), nnodes).transpose(0, 2, 1, 3)
-
-        # the edge intervals take the edge-node values (linear fold) in slots 1, 2
-        Me_used = Me.at[:, :, 1].set(jnp.where(first[:, None], Me[:, :, 0],
-                                               jnp.where(last[:, None], Me[:, :, 2], Me[:, :, 1])))
-        Me_used = Me_used.at[:, :, 2].set(jnp.where(first[:, None], Me[:, :, 1],
-                                                    jnp.where(last[:, None], Me[:, :, 3], Me[:, :, 2])))
         w_edge = jnp.zeros_like(wph)
         w_edge = w_edge.at[:, 1].set(wph[:, 1] * (first | last))
         w_edge = w_edge.at[:, 2].set(wph[:, 2] * (first | last))
         w_cubic = wph - w_edge
 
-        # band integrals at the phase of each point: cubic fold + edge correction
-        def band_integrals(G_, Ge_):
-            cubic = jnp.einsum("kijm,imn,ij->kin", M4, G_, w_cubic)
-            edge = jnp.einsum("kijm,imn,ij->kin", Me_used, Ge_, w_edge)
-            return cubic + edge
-
-        F = band_integrals(pt["G"], pt["Ge"])                 # (2, n, nc)
+        # band integrals at the phase of each point: gather the phase-node
+        # integrals (cubic fold) and add the edge correction (linear fold at
+        # the edge phase nodes, slots 1 and 2 of the edge intervals)
+        B_sel = jnp.take_along_axis(pt["B"], idxph[:, None, :, None], axis=2)   # (n, 2, 4, nc)
+        cubic = jnp.einsum("ij,ikjn->kin", w_cubic, B_sel)
+        Be1 = jnp.where(first[:, None, None], pt["Be"][:, :, 0, :], pt["Be"][:, :, 2, :])
+        Be2 = jnp.where(first[:, None, None], pt["Be"][:, :, 1, :], pt["Be"][:, :, 3, :])
+        edge = jnp.einsum("ij,ikjn->kin", w_edge[:, 1:3], jnp.stack([Be1, Be2], axis=2))
+        F = cubic + edge                                                      # (2, n, nc)
 
         # color factor and flux
         color = jnp.sum(F * (c ** powers)[None], axis=-1) * 10. ** (-0.4 * c * pt["CLb"])
@@ -589,7 +577,12 @@ def make_pointwise_model(static, nnodes, nnodes0, nc):
 
         # model variance: M0 / M1 integrals (band averages for SALT3, as
         # sncosmo: rescaled by "Vnrm"), LCRV / errscale at wave_eff
-        F0 = band_integrals(pt["G0"][:, :, None], pt["Ge0"][:, :, None])[:, :, 0]   # (2, n)
+        B0_sel = jnp.take_along_axis(pt["B0"], idxph[:, None, :], axis=2)       # (n, 2, 4)
+        cubic0 = jnp.einsum("ij,ikj->ki", w_cubic, B0_sel)
+        B0e1 = jnp.where(first[:, None], pt["B0e"][:, :, 0], pt["B0e"][:, :, 2])
+        B0e2 = jnp.where(first[:, None], pt["B0e"][:, :, 1], pt["B0e"][:, :, 3])
+        edge0 = w_edge[:, 1][None] * B0e1.T + w_edge[:, 2][None] * B0e2.T       # (2, n)
+        F0 = cubic0 + edge0                                                   # (2, n)
         flux0 = F0[0]
         ftot = (F0[0] + x1 * F0[1]) / pt["Vnrm"]
         Vnodes = jnp.take_along_axis(pt["Vcol"], idxv[:, None, :], axis=2)          # (n, 4, 4)
@@ -839,8 +832,8 @@ def fit_one_pointwise(theta0, pt, model, disjoint, nblocks, modelcov=True, niter
     return out
 
 
-@partial(jax.jit, static_argnames=("smodel", "nnodes", "nnodes0", "nc", "t0_offsets", "c_values", "free"))
-def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
+@partial(jax.jit, static_argnames=("smodel", "nc", "t0_offsets", "c_values", "free"))
+def initial_pointwise(theta_in, packed, smodel, nc,
                       t0_offsets=(0.,), c_values=None, free=None):
     """Initial guess of a batch of targets.
 
@@ -852,8 +845,8 @@ def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
         Packed arrays of the batch (one row per target).
     smodel : str
         Key of the static model (see :func:`get_static_model`).
-    nnodes, nnodes0, nc : int
-        Compiled shapes of the batch (see :func:`saltjax.data.build_point_data`).
+    nc : int
+        Number of color terms (see :func:`saltjax.data.build_point_data`).
     t0_offsets : tuple, optional
         Offsets added to the starting t0. The default is (0.,).
     c_values : tuple or None, optional
@@ -866,7 +859,7 @@ def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
     jax.Array
         Initial (t0, x0, x1, c), shape (ntargets, 4).
     """
-    model = make_pointwise_model(_STATICS[smodel], nnodes, nnodes0, nc)
+    model = make_pointwise_model(_STATICS[smodel], nc)
     free_ = np.arange(4) if free is None else np.asarray([int(i) for i in free])
 
     dt0, color = jnp.meshgrid(jnp.asarray(t0_offsets),
@@ -917,9 +910,9 @@ def initial_pointwise(theta_in, packed, smodel, nnodes, nnodes0, nc,
     return jax.vmap(initial_one)(packed, theta_in)
 
 
-@partial(jax.jit, static_argnames=("smodel", "nnodes", "nnodes0", "nc", "disjoint", "nblocks",
+@partial(jax.jit, static_argnames=("smodel", "nc", "disjoint", "nblocks",
                                    "modelcov", "nrefit", "loss", "f_scale", "free"))
-def fit_pointwise_batch(theta0, packed, smodel, nnodes, nnodes0, nc, disjoint, nblocks,
+def fit_pointwise_batch(theta0, packed, smodel, nc, disjoint, nblocks,
                         modelcov=True, nrefit=10, loss="linear", f_scale=1.0, free=None):
     """Fit a batch of targets (vectorised :func:`fit_one_pointwise`).
 
@@ -931,8 +924,8 @@ def fit_pointwise_batch(theta0, packed, smodel, nnodes, nnodes0, nc, disjoint, n
         Packed arrays of the batch (one row per target).
     smodel : str
         Key of the static model (see :func:`get_static_model`).
-    nnodes, nnodes0, nc : int
-        Compiled shapes of the batch (see :func:`saltjax.data.build_point_data`).
+    nc : int
+        Number of color terms (see :func:`saltjax.data.build_point_data`).
     disjoint, nblocks : bool, int
         Covariance block structure (see :func:`get_cinv_pointwise`).
     modelcov, nrefit : optional
@@ -947,7 +940,7 @@ def fit_pointwise_batch(theta0, packed, smodel, nnodes, nnodes0, nc, disjoint, n
     dict
         theta, cov, chi2, ndof, converged and nrefit, one entry per target.
     """
-    model = make_pointwise_model(_STATICS[smodel], nnodes, nnodes0, nc)
+    model = make_pointwise_model(_STATICS[smodel], nc)
     free = (0, 1, 2, 3) if free is None else tuple(int(i) for i in free)
     return jax.vmap(lambda theta_, pt_: fit_one_pointwise(theta_, pt_, model, disjoint, nblocks,
                                                           modelcov, 20, 10, nrefit, 0.1, loss, f_scale,
