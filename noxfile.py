@@ -18,6 +18,12 @@ def coverage(session):
 
 
 @nox.session
+def lint(session):
+    session.install(".[dev]")
+    session.run("ruff", "check", *session.posargs)
+
+
+@nox.session
 def docs(session):
     session.install(".[docs]")
     with session.chdir("docs"):
