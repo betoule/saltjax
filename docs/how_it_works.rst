@@ -37,15 +37,17 @@ bicubic-convolution kernel (Keys, :math:`a=-0.5`), which becomes bilinear when t
 phase is in the first or last interval of the grid. The band sum is linear in the
 surfaces, so saltjax integrates the surfaces through the bands *at the native phase
 nodes* (with the same kernel in wavelength), then applies *the same kernel in phase*
-when fitting. This gives the same result as sncosmo, not an approximation of it.
+when fitting. The per-`(target, band)` band integrals are prepared once per call and
+reused by all points in that group. This gives the same result as sncosmo, not an
+approximation of it.
 
 **Effects, exactly, per target.**
 During the fit, the redshift and the parameters of the effects (e.g. :math:`E(B-V)`
 and :math:`R_V` of the Milky Way and of the host) are fixed. So :math:`E(\lambda)` is a
-fixed weight of the band sum, like the bandpass. saltjax computes, for each target,
-the band integrals of the surfaces at its own redshift, with its own transmission
-(:func:`saltjax.data.band_integrals`), on sncosmo's wavelength grid. This is exact for any
-effect that is a transmission in wavelength, whatever its law or frame, and whatever
+fixed weight of the band sum, like the bandpass. saltjax computes, for each target and
+band, the band integrals of the surfaces at its own redshift, with its own transmission
+(:func:`saltjax.data.build_point_data`), on sncosmo's wavelength grid. This is exact for
+any effect that is a transmission in wavelength, whatever its law or frame, and whatever
 the spread of its parameters between targets.
 
 **Color as an exact series.**
@@ -63,12 +65,11 @@ remainder is below :math:`10^{-13}` for :math:`|c| \le` ``c_max`` (1.5 by defaul
 Model fluxes therefore equal sncosmo's to machine precision (about
 :math:`10^{-15}` in relative terms).
 
-**Model-covariance tables.**
-As in sncosmo, the model covariance does not depend on the effects. Its band integrals
-are tabulated once on a fine redshift grid (:math:`\Delta z = 2.5\times10^{-4}` by
-default, cached) and interpolated in redshift with the same cubic kernel. **This is the
-only approximation:** model covariances differ from sncosmo's by about
-:math:`10^{-6}` (median) in relative terms.
+**Model covariance, without redshift tables.**
+As in sncosmo, the model covariance does not depend on the effects. saltjax includes the
+SALT2/SALT3 variance surfaces in the same per-point data preparation as the flux
+surfaces, so no separate redshift grid or covariance table is needed. The model
+covariance is held fixed during each refit, as in ``sncosmo.fit_lc``.
 
 Evaluating the model during the fit therefore costs a few operations per point
 instead of a sum over hundreds of wavelengths.
@@ -144,10 +145,10 @@ fitted in batches whose shape depends only on that number. Compiled functions ar
 therefore reused by any later call.
 
 **Compiled once per session.**
-All the needed shapes are compiled before fitting, in parallel threads, and the redshift
-tables are cached. The first call of a session pays for tabulation and compilation (a
-few seconds); later calls do not. The band integrals of each target (with its effects)
-are computed at each call, in well under a millisecond per target.
+All the needed shapes are compiled before fitting, in parallel threads, and the SALT
+surfaces are loaded once. The first call of a session pays for loading and compilation
+(a few seconds); later calls reuse the compiled functions. Per-call band integrals are
+computed directly, without a fit-level cache.
 
 **Dust costs nothing during the fit.**
 The effects are folded into the band integrals before the fit, so a model flux costs the

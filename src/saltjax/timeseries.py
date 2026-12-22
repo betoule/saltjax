@@ -35,9 +35,9 @@ import jax.numpy as jnp
 from functools import partial
 
 from .data import (LC_KEYS, check_magsys, get_time_key, get_target_position,
-                   select_covered_points, select_phase_range, get_lightcurve_arrays)
+                   select_covered_points, select_phase_range, get_lightcurve_arrays,
+                   get_band_grids, pad_band_grids)
 from .effects import get_effects, parameter_table, transmission
-from .tables import get_band_grids, pad_band_grids
 from .fit import get_bucket_length
 from .fitter import enable_x64, get_compiled, compile_all
 
@@ -526,8 +526,8 @@ def get_timeseries_tables(template, bands, spacing=5.):
     -------
     dict
         'bands', 'band_wave', 'band_base' (integration weights), 'band_range'
-        and 'wave_range' (rest frame), as :func:`saltjax.tables.build_tables`
-        (so that :func:`saltjax.data.select_covered_points` can use it).
+        and 'wave_range' (rest frame), so that
+        :func:`saltjax.data.select_covered_points` can use it.
     """
     band_wave, band_base, _, band_range = pad_band_grids(get_band_grids(bands, spacing=spacing))
     return dict(bands=list(bands), band_wave=band_wave, band_base=band_base, band_range=band_range,
@@ -613,7 +613,7 @@ def pack_timeseries(data, targets, template, indexes=None, phase_range=None,
                     mwebv_key="mwebv", mw_r_v=3.1, time_key=None, pad_to=16):
     """Pack the lightcurves and the per-target band integrals into padded arrays.
 
-    As :func:`saltjax.data.pack_lightcurves`, for a time-series template.
+    As in :func:`saltjax.fit.fit_salt`, for a time-series template.
 
     Parameters
     ----------
@@ -1145,8 +1145,8 @@ def get_t0_offsets(template, guess="data", step=T0_STEP):
 def get_timeseries_batches(packed, t0_in, fittable, batch_points=2048):
     """Group the targets in batches of fixed shapes.
 
-    As :func:`saltjax.fit.get_batches`: targets are bucketed by number of
-    points, so that compiled functions are reused by any later call.
+    Targets are bucketed by number of points, so that compiled functions
+    are reused by any later call.
 
     Parameters
     ----------

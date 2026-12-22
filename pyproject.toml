@@ -43,6 +43,7 @@ docs = [
     "sphinx-design",
 ]
 tests = ["pytest", "coverage", "iminuit"]
+dev = ["ruff"]
 progress = ["tqdm"]
 
 [tool.setuptools]

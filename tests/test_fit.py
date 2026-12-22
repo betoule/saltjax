@@ -136,30 +136,6 @@ def test_get_bucket_length():
     assert saltjax.fit.get_bucket_length(100, base=2, minimum=10) == 160
 
 
-def test_fit_steps(simulation):
-    """ the steps put together give the same as fit_salt """
-    from saltjax.tables import get_tables, get_salt_source
-    from saltjax.model import phase_grids
-    from saltjax.fitter import enable_x64
-
-    data, targets = simulation
-    indexes = list(targets.index)
-    tables = get_tables(sorted(data["band"].unique()), get_salt_source("salt2"),
-                        targets["z"].min(), targets["z"].max())
-    with enable_x64(True):
-        packed = saltjax.data.pack_lightcurves(data, targets, tables, indexes=indexes)
-        fittable = saltjax.fit.select_fittable(packed)
-        assert fittable.all()
-        theta_in, scan = saltjax.fit.get_initial_theta(packed, targets.loc[indexes])
-        assert theta_in.shape == (len(indexes), 4)
-        batches = saltjax.fit.get_batches(packed, theta_in, fittable)
-        assert sum(len(batch_[1]) for batch_ in batches) == len(indexes)
-        out = saltjax.fit.fit_batches(batches, phase_grids(tables), len(tables["bands"]), scan=scan)
-    results = saltjax.fit.get_results_table(out, packed, indexes, index_name=targets.index.name)
-    ref = saltjax.fit.fit_salt(data, targets)
-    np.testing.assert_allclose(results[PARAMS].astype(float), ref[PARAMS].astype(float), rtol=1e-12)
-
-
 def test_get_initial_theta_bad_guess(simulation):
     with pytest.raises(ValueError):
         saltjax.fit.get_initial_theta({}, None, guess="random")

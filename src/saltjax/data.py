@@ -1,371 +1,562 @@
-"""Pack lightcurves and per-target band integrals into padded arrays for the fit.
+"""Per-point data of the SALT fit: bandpass grids, effects, color law and band integrals.
 
-The fit works on fixed-shape arrays (one row per target, one column per
-lightcurve point, padded), so that it can be vectorised and compiled with JAX.
-This module builds these arrays:
+:func:`build_point_data` integrates the SALT surfaces and the effects transmission
+over each lightcurve point (its bandpass at its redshift), and contracts the surfaces
+with the integrands at the surface phase nodes -- without any upstream table: the
+results depend only on the points, the surfaces and the effects. The compiled model
+then only interpolates these band integrals in phase, at every model evaluation.
 
-- :func:`band_integrals` integrates the SALT surfaces in each band, for each
-  target (its redshift and its effects), at the surface phase nodes.
-- :func:`pack_lightcurves` selects the lightcurve points used by the fit,
-  places them in padded arrays and adds the band integrals and the redshift
-  tables of each target.
-
-Each step is also available on its own, to check or plot intermediate
-products: :func:`get_colorlaw_terms`, :func:`get_band_integrand`,
-:func:`get_wavelength_kernels`, :func:`project_surfaces` (band integrals);
-:func:`check_magsys`, :func:`get_target_position`,
-:func:`select_covered_points`, :func:`select_phase_range`,
-:func:`get_lightcurve_slots`, :func:`get_lightcurve_arrays`,
-:func:`get_redshift_tables` (lightcurves).
+The band and lightcurve helpers are also available on their own, to check or plot
+intermediate products: :func:`get_band_grids`, :func:`pad_band_grids`,
+:func:`get_bandpass`, :func:`bandpass_digest`, :func:`check_magsys`,
+:func:`get_target_position`, :func:`select_covered_points`,
+:func:`select_phase_range`, :func:`get_lightcurve_slots`,
+:func:`get_lightcurve_arrays`.
 """
 
+import hashlib
+import math
 import warnings
 
 import numpy as np
 from scipy import sparse
+import sncosmo
+from sncosmo.constants import HC_ERG_AA, SPECTRUM_BANDFLUX_SPACING
+from sncosmo.utils import integration_grid
 
 from .kernel import kernel_weights
-from .tables import EDGE_NODES, LN10_04
-from .effects import get_effects, parameter_table, transmission, wave_limits
+from .effects import transmission, wave_limits
 
-__all__ = ["pack_lightcurves", "band_integrals",
-           # band integrals, step by step
-           "get_colorlaw_terms", "get_band_integrand", "get_wavelength_kernels",
-           "project_surfaces",
+__all__ = ["build_point_data",
+           # bands, step by step
+           "get_band_grids", "pad_band_grids", "get_bandpass", "bandpass_digest",
            # lightcurves, step by step
            "get_time_key", "check_magsys", "get_target_position",
            "select_covered_points", "select_phase_range",
-           "get_lightcurve_slots", "get_lightcurve_arrays", "get_redshift_tables"]
+           "get_lightcurve_slots", "get_lightcurve_arrays"]
 
-# keys of the packed arrays, see pack_lightcurves()
+# keys of the packed lightcurve arrays
 LC_KEYS = ("t", "flux", "err", "zpn", "band", "mask")     # (ntargets, npoints) arrays
-FIT_KEYS = ("K", "Ke", "CLb", "F", "Fe", "V", "Ve", "CD", "z") + LC_KEYS  # used by the fit
-CHUNK = 256    # targets per block of the band integrals (limits memory)
 
-# tables interpolated on the redshift grid, see tables.build_tables()
-_REDSHIFT_TABLES = ("F", "Fe", "V", "Ve", "CD")
 
+LN10_04 = -0.4 * np.log(10)
 
 # ================== #
 #                    #
-#   Band integrals   #
+#   Bands            #
 #                    #
 # ================== #
-def band_integrals(tables, z, effects=()):
-    """Get the band integrals of the SALT surfaces of each target, with its effects.
-
-    For a target at redshift z (a = 1/(1+z)), in band b and for the color term
-    n, at each phase node p of the M0/M1 surfaces M_k, this computes (exactly
-    as ``sncosmo.Model.bandflux``, on the same wavelength grid)::
-
-        K[b, k, n, p] = sum_lambda a M_k(p, a lambda) T_b(lambda) lambda dlambda / (hc zp_b)
-                        x E(lambda) x (-0.4 ln10 dCL(a lambda))^n / n!
-
-    with E the transmission of the effects and dCL the deviation of the color
-    law from its band mean CLb (so that the color factor is
-    ``10**(-0.4 c CLb) sum_n c^n K[..., n, :]``).
-
-    Targets are processed by blocks of `CHUNK` to limit memory.
+def get_bandpass(band):
+    """The ``sncosmo.Bandpass`` of a band: a registered name or an instance (as-is).
 
     Parameters
     ----------
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
-
-    z : numpy.ndarray
-        Redshifts of the targets.
-
-    effects : list of dict, optional
-        Effects and their parameters for these targets (output of
-        :func:`saltjax.effects.get_effects`). The default is no effect.
+    band : str or sncosmo.Bandpass
+        Name of a sncosmo-registered bandpass, or a ``sncosmo.Bandpass``
+        instance (e.g. an effective bandpass built from a survey filterlib).
 
     Returns
     -------
-    K : numpy.ndarray
-        Band integrals, shape (ntargets, nbands, 2, nc, nphase).
-
-    Ke : numpy.ndarray
-        Same at the edge-interval nodes, with a linear kernel in wavelength
-        (see :data:`saltjax.tables.EDGE_NODES`), shape (..., 4).
-
-    CLb : numpy.ndarray
-        Band mean of the color law, shape (ntargets, nbands).
-
-    See Also
-    --------
-    pack_lightcurves : Pack the lightcurves and these band integrals for the fit.
+    sncosmo.Bandpass
+        The bandpass.
     """
-    z = np.asarray(z, float)
-    blocks = [_get_block_band_integrals_(tables, z[start:start + CHUNK],
-                                         _select_effects_(effects, slice(start, start + CHUNK)))
-              for start in range(0, len(z), CHUNK)]
-
-    # no target: empty arrays with the right shapes
-    if len(blocks) == 0:
-        nk, nph, _ = tables["M"].shape
-        nb, nc = len(tables["band_wave"]), tables["nc"]
-        return (np.zeros((0, nb, nk, nc, nph)), np.zeros((0, nb, nk, nc, len(EDGE_NODES))),
-                np.zeros((0, nb)))
-
-    K, Ke, CLb = (np.concatenate(block_) for block_ in zip(*blocks))
-    return K, Ke, CLb
+    return band if isinstance(band, sncosmo.Bandpass) else sncosmo.get_bandpass(band)
 
 
-def _get_block_band_integrals_(tables, z, effects):
-    """Get the band integrals of a block of targets (see :func:`band_integrals`).
+def bandpass_digest(bandpass):
+    """Short digest of the transmission of a bandpass (its cache identity)."""
+    return hashlib.sha1(np.asarray(bandpass.wave, dtype=np.float64).tobytes()
+                        + np.asarray(bandpass.trans, dtype=np.float64).tobytes()).hexdigest()[:16]
+
+def get_band_grids(bands, spacing=5.):
+    """Get the band integration grids (as ``sncosmo.Model.bandflux``).
 
     Parameters
     ----------
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
+    bands : list of str or sncosmo.Bandpass
+        Bandpasses: names of the sncosmo-registered bandpasses, or
+        ``sncosmo.Bandpass`` instances (e.g. effective bandpasses built
+        from a survey filterlib).
 
-    z : numpy.ndarray
-        Redshifts of the targets of the block.
-
-    effects : list of dict
-        Effects with their parameters for the targets of the block.
-
-    Returns
-    -------
-    K, Ke, CLb : numpy.ndarray
-        As :func:`band_integrals`, for the targets of the block.
-    """
-    surfaces = tables["M"]                                  # (nk, nphase, nwave)
-    surfaces_edge = surfaces[:, list(EDGE_NODES)]           # (nk, 4, nwave)
-    wave = tables["band_wave"]                              # (nbands, nlambda) observer frame [A]
-
-    # rest-frame wavelengths of the band integration grids
-    a = 1. / (1. + z)                                       # (ntargets,)
-    rest_wave = a[:, None, None] * wave[None]               # (ntargets, nbands, nlambda)
-
-    # color law: band mean and deviation from it
-    colorlaw_mean, colorlaw_dev = get_colorlaw_terms(tables, rest_wave)
-
-    # transmission of the effects, at the observer-frame wavelengths
-    trans = transmission(effects, wave.ravel(), a).reshape(rest_wave.shape)
-    integrand = get_band_integrand(tables, a, trans, colorlaw_dev)  # (ntargets, nbands, nlambda, nc)
-
-    # interpolation kernel of the surfaces at the rest wavelengths:
-    # cubic for the regular phase nodes, linear for the edge phase nodes (as sncosmo)
-    idx, weights, weights_linear = get_wavelength_kernels(rest_wave, tables["M_wave"])
-    lo, hi = idx.min((0, 2, 3)), idx.max((0, 2, 3)) + 1     # surface nodes spanned by each band
-
-    K = project_surfaces(surfaces, idx, weights, integrand, lo, hi)
-    Ke = project_surfaces(surfaces_edge, idx, weights_linear, integrand, lo, hi)
-    return K, Ke, colorlaw_mean
-
-
-def _select_effects_(effects, sel):
-    """Get the effects with their parameters restricted to the targets `sel`.
-
-    Parameters
-    ----------
-    effects : list of dict
-        Effects (output of :func:`saltjax.effects.get_effects`).
-
-    sel : slice
-        Targets to keep.
+    spacing : float, optional
+        Wavelength step of the integration [A]. The default is 5.
 
     Returns
     -------
     list of dict
-        Effects with their parameter arrays sliced (new dicts, the inputs are
-        not modified).
+        One dict per band: 'bp' (the ``sncosmo.Bandpass``), 'wave' (observer
+        frame [A]), 'wgt' (wave x transmission) and 'base' (the integration
+        weight, wgt dwave / (hc zp_ab)).
     """
-    return [effect_ | dict(params={name_: values_[sel] for name_, values_ in effect_["params"].items()})
-            for effect_ in effects]
+    ab = sncosmo.get_magsystem("ab")
+    band_grids = []
+    for band_ in bands:
+        bandpass = get_bandpass(band_)
+        wave, dwave = integration_grid(bandpass.minwave(), bandpass.maxwave(), spacing)
+        wgt = wave * bandpass(wave)
+        band_grids.append(dict(bp=bandpass, wave=wave, wgt=wgt,
+                               base=wgt * dwave / HC_ERG_AA / ab.zpbandflux(bandpass)))
+    return band_grids
 
-
-def get_colorlaw_terms(tables, rest_wave):
-    """Get the band mean of the color law and the deviation from it.
+def pad_band_grids(band_grids):
+    """Pad the band integration grids to the same length (zero weight).
 
     Parameters
     ----------
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
-
-    rest_wave : numpy.ndarray
-        Rest-frame wavelengths [A], shape (ntargets, nbands, nlambda).
+    band_grids : list of dict
+        Output of :func:`get_band_grids`.
 
     Returns
     -------
-    colorlaw_mean : numpy.ndarray
-        Band mean of the color law (CLb), weighted by the band integration
-        weights, shape (ntargets, nbands).
+    band_wave : numpy.ndarray
+        Wavelengths [A] (edge-padded), shape (nbands, nlambda).
 
-    colorlaw_dev : numpy.ndarray
-        -0.4 ln10 (CL - CLb), shape (ntargets, nbands, nlambda).
+    band_base : numpy.ndarray
+        Integration weights (zero-padded), shape (nbands, nlambda).
+
+    band_wgt : numpy.ndarray
+        wave x transmission (zero-padded), shape (nbands, nlambda).
+
+    band_range : numpy.ndarray
+        Wavelength range of each band [A], shape (nbands, 2).
     """
-    band_weights = tables["band_wgt"]                       # (nbands, nlambda)
-    colorlaw = tables["source"]._colorlaw(rest_wave.ravel()).reshape(rest_wave.shape)
-    colorlaw_mean = (colorlaw * band_weights).sum(-1) / band_weights.sum(-1)
-    colorlaw_dev = LN10_04 * (colorlaw - colorlaw_mean[..., None])
-    return colorlaw_mean, colorlaw_dev
+    nlambda = max(len(grid_["wave"]) for grid_ in band_grids)
+    band_wave = np.array([np.pad(grid_["wave"], (0, nlambda - len(grid_["wave"])), mode="edge")
+                          for grid_ in band_grids])
+    band_base, band_wgt = (np.array([np.pad(grid_[key], (0, nlambda - len(grid_[key]))) for grid_ in band_grids])
+                           for key in ("base", "wgt"))
+    band_range = np.array([[grid_["bp"].minwave(), grid_["bp"].maxwave()] for grid_ in band_grids])
+    return band_wave, band_base, band_wgt, band_range
 
 
-def get_band_integrand(tables, a, trans, colorlaw_dev):
-    """Get the band integrand of each color term (but the surfaces).
+# ================== #
+#                    #
+#   Per-point data   #
+#                    #
+# ================== #
 
-    ``integrand[..., n] = a base trans colorlaw_dev^n / n!``, the Taylor terms
-    of ``exp(c colorlaw_dev)`` in the color c.
+# snap the compiled shapes, to limit the number of compilations
+NNODES_SNAP = 64
+
+NC_SNAP = 4
+
+
+def get_ncolor_terms(xmax, tol=1e-13):
+    """Get the number of terms of the exponential series so that the remainder < tol.
+
+    The color factor ``exp(x)`` with ``x = -0.4 ln10 c dCL`` is written as its
+    series; ``xmax`` is the largest ``|x|``.
 
     Parameters
     ----------
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables` (uses ``"band_base"``,
-        the band transmission x lambda dlambda / (hc zp), and ``"nc"``, the
-        number of color terms).
+    xmax : float
+        Largest absolute value of the exponent.
 
-    a : numpy.ndarray
-        Scale factors 1/(1+z), shape (ntargets,).
-
-    trans : numpy.ndarray
-        Transmission of the effects, shape (ntargets, nbands, nlambda).
-
-    colorlaw_dev : numpy.ndarray
-        Deviation of the color law from its band mean (see
-        :func:`get_colorlaw_terms`), shape (ntargets, nbands, nlambda).
+    tol : float, optional
+        Tolerance on the first neglected term. The default is 1e-13.
 
     Returns
     -------
-    numpy.ndarray
-        Integrand, shape (ntargets, nbands, nlambda, nc).
+    int
+        Number of terms.
     """
-    ncolor = tables["nc"]
-    integrand = np.empty(trans.shape + (ncolor,))
-    integrand[..., 0] = a[:, None, None] * tables["band_base"][None] * trans
-    # recursion: term n = term n-1 x colorlaw_dev / n
-    for n in range(1, ncolor):
-        integrand[..., n] = integrand[..., n - 1] * colorlaw_dev / n
-
-    return integrand
+    return next(n for n in range(1, 200) if xmax ** n / math.factorial(n) < tol)
 
 
-def get_wavelength_kernels(rest_wave, surface_wave):
-    """Get the interpolation kernels of the surfaces at the rest wavelengths.
+def build_point_data(points, position, z, labels, bandpasses, static, effects,
+                     time_key=None, pad_to=16):
+    """Build the per-point arrays of the pointwise model for a batch of targets.
 
-    As in sncosmo, the kernel is applied in node-index space (non-uniform
-    wavelength grids are supported).
+    Everything is computed here, in numpy, for these points only (no cache,
+    no table): the band integration grids (the flux grid of each bandpass,
+    scaled by the redshift of the target; the shifted grid of the model
+    variance, as ``sncosmo``), the transmission of the effects, the color-law
+    terms, and the band integrals of the surfaces at their phase nodes. Every
+    model quantity is constant within a (target, band) group -- points of a
+    group share their redshift, bandpass and effects -- so it is computed once
+    per group (the integrands are folded onto the surface wavelength nodes,
+    then contracted with the surfaces) and scattered to the points. The
+    results depend only on the points, the surfaces and the effects -- never
+    on the number of bands or on the size of the survey.
+
+    Parameters
+    ----------
+    points : pandas.DataFrame
+        Rows of the selected lightcurves of the batch (columns: `time_key`,
+        'band', 'flux', 'fluxerr' and 'zp').
+    position : numpy.ndarray
+        (npoints,) row of each point in the targets of the batch.
+    z : numpy.ndarray
+        (ntargets,) redshifts of the targets of the batch.
+    labels : list of str
+        Band labels (values of the 'band' column of `points`).
+    bandpasses : dict or None
+        ``{label: sncosmo.Bandpass}``; None: the registered bandpasses.
+    static : dict
+        Output of :func:`saltjax.fitter.get_static_model`.
+    effects : list of dict
+        Effects with their parameters for the targets of the batch
+        (see :func:`saltjax.effects.get_effects`).
+    time_key : str or None, optional
+        Time column of `points`. The default is None.
+    pad_to : int, optional
+        Number of points per target of the padded arrays. The default is 16.
+
+    Returns
+    -------
+    dict
+        Packed arrays (one row per target; padded points are zero): the
+        lightcurves ('t', 'flux', 'err', 'zpn', 'mask'), the per-point model
+        data ('z', 'CLb', 'Vnrm', 'Vcol', 'Vecol', 'CD', 'blockid', 'bandid'),
+        and the band integrals at the surface phase nodes: 'B' (flux integrals,
+        shape (npoints, 2, nphase, nc)), 'Be' (edge phase nodes, linear
+        wavelength fold, shape (npoints, 2, 4, nc)), 'B0' and 'B0e' (model
+        variance integrals, shapes (npoints, 2, nphase) and (npoints, 2, 4)),
+        plus the meta entries 'nc' (number of color terms), 'disjoint' (True
+        when each covariance block belongs to a single target) and 'nbands'
+        (number of labels).
+    """
+    ntargets = len(z)
+    z = np.asarray(z, float)
+    a = 1. / (1. + z)
+
+    # lightcurves (padded), and the label of each point
+    slot, npoints = get_lightcurve_slots(position, pad_to=pad_to)
+    lightcurves = get_lightcurve_arrays(points, position, ntargets, labels,
+                                        time_key=time_key, pad_to=pad_to)
+    band_ids = {label_: i for i, label_ in enumerate(labels)}
+    label_of_point = points["band"].map(band_ids).to_numpy(int)
+
+    # bandpass of each label, and its integration grid (observer frame)
+    grids = []
+    for label_ in labels:
+        bp = sncosmo.get_bandpass(label_) if bandpasses is None else bandpasses[label_]
+        wave, dwave = integration_grid(bp.minwave(), bp.maxwave(), static["spacing"])
+        wgt = wave * bp(wave)
+        grids.append(dict(bp=bp, wave=wave, wgt=wgt,
+                          base=wgt * dwave / HC_ERG_AA / sncosmo.get_magsystem("ab").zpbandflux(bp)))
+    ngrid_max = max(len(grid_["wave"]) for grid_ in grids)
+
+    def pad_(array_, mode="edge"):
+        return np.array([np.pad(line_, (0, ngrid_max - len(line_)), mode=mode) for line_ in array_])
+
+    wave_pad = pad_([grid_["wave"] for grid_ in grids])       # (nlabels, ngrid_max)
+    wgt_pad = pad_([grid_["wgt"] for grid_ in grids], mode="constant")
+    base_pad = pad_([grid_["base"] for grid_ in grids], mode="constant")
+
+    # (target, band) groups: every model quantity is constant within a group
+    # (same redshift, bandpass and effects), so it is computed once per group
+    # and scattered to the points of the group afterwards
+    key = position * len(labels) + label_of_point
+    _, rep, group_of_point = np.unique(key, return_index=True, return_inverse=True)
+    ngroups = len(rep)
+    group_position = position[rep]                            # (ngroups,)
+    group_label = label_of_point[rep]                         # (ngroups,)
+
+    # rest wavelengths of the flux integrals, and the effects transmission
+    a_group = a[group_position]                               # (ngroups,)
+    rest_wave = a_group[:, None] * wave_pad[group_label]      # (ngroups, ngrid_max)
+    trans = np.zeros(rest_wave.shape)
+    for ilabel, grid_ in enumerate(grids):
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
+            continue
+        rows = np.unique(group_position[gs])
+        eff_ = [effect_ | dict(params={name_: values_[rows] for name_, values_ in effect_["params"].items()})
+                for effect_ in effects]
+        trans_l = np.zeros((len(gs), ngrid_max))
+        trans_l[:, :len(grid_["wave"])] = transmission(eff_, grid_["wave"], a[rows])[
+            np.searchsorted(rows, group_position[gs])]
+        trans[gs] = trans_l
+
+    # color law: band mean and deviation from it
+    colorlaw = static["source"]._colorlaw(rest_wave.ravel()).reshape(rest_wave.shape)
+    wgt_group = wgt_pad[group_label]
+    CLb = (colorlaw * wgt_group).sum(-1) / wgt_group.sum(-1)
+    colorlaw_dev = LN10_04 * (colorlaw - CLb[:, None])
+
+    # number of color terms: exact up to c_max for these points
+    nc = NC_SNAP * math.ceil(get_ncolor_terms(static["c_max"] * np.abs(colorlaw_dev).max()) / NC_SNAP)
+
+    # flux integrand and its color powers
+    P = np.zeros(rest_wave.shape + (nc,))
+    P[..., 0] = a_group[:, None] * base_pad[group_label] * trans
+    for n in range(1, nc):
+        P[..., n] = P[..., n - 1] * colorlaw_dev / n
+
+    # fold onto the surface wavelength nodes (flux grid)
+    idx, weights, weights_linear = _kernels_(rest_wave, static["M_wave"])
+    lo = idx.min((-2, -1))
+    nnodes = _snap_(int((idx.max((-2, -1)) + 1 - lo).max()))
+    G = _fold_(idx, weights, P, lo, nnodes)
+    Ge = _fold_(idx, weights_linear, P, lo, nnodes)
+
+    # model variance: M0 / M1 integrals on the shifted grids (as sncosmo)
+    bp_min = np.array([grid_["bp"].minwave() for grid_ in grids])[group_label]
+    bp_max = np.array([grid_["bp"].maxwave() for grid_ in grids])[group_label]
+    grid_v, dwave_v, valid_v = _shifted_grids_(a_group * bp_min, a_group * bp_max, static["spacing"])
+    P0 = np.zeros(grid_v.shape)
+    S0 = np.zeros(ngroups)                                    # sum of the transmission weights
+    for ilabel, grid_ in enumerate(grids):
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
+            continue
+        obs_wave = grid_v[gs] / a_group[gs][:, None]          # observer-frame wavelengths
+        trans_v = np.interp(obs_wave.ravel(), grid_["bp"].wave, grid_["bp"].trans).reshape(obs_wave.shape)
+        P0[gs] = np.where(valid_v[gs], trans_v * grid_v[gs] * dwave_v[gs][:, None] / HC_ERG_AA, 0.)
+        S0[gs] = np.where(valid_v[gs], trans_v * grid_v[gs], 0.).sum(-1)
+    idx0, weights0, weights0_linear = _kernels_(grid_v, static["M_wave"])
+    lo0 = idx0.min((-2, -1))
+    nnodes0 = _snap_(int((idx0.max((-2, -1)) + 1 - lo0).max()))
+    G0 = _fold_(idx0, weights0, P0[..., None], lo0, nnodes0)[:, :, 0]
+    Ge0 = _fold_(idx0, weights0_linear, P0[..., None], lo0, nnodes0)[:, :, 0]
+
+    # SALT3: sncosmo divides the model variance by the band average (not the
+    # band integral) of M0 + x1 M1; the average is the integral rescaled by
+    # this per-point factor (the spacing is constant within each grid)
+    Vnrm = np.where(static["relative_var"], 1., dwave_v * S0 / HC_ERG_AA)
+
+    # LCRV / errscale at the effective (rest-frame) wavelength of each shifted
+    # bandpass (as sncosmo), and color dispersion
+    wave_eff = np.zeros(ngroups)
+    for ilabel, grid_ in enumerate(grids):
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
+            continue
+        rows = np.unique(group_position[gs])
+        wave_eff[gs] = _shifted_wave_eff_(a[rows], grid_["bp"])[np.searchsorted(rows, group_position[gs])]
+    Vcol, Vecol = _variance_columns_(wave_eff, static)
+    CD = static["source"]._colordisp(wave_eff)
+
+    # covariance blocks: one per distinct transmission (bandpass digest)
+    digests = [bandpass_digest(grid_["bp"]) for grid_ in grids]
+    _, block_of_label = np.unique(digests, return_inverse=True)
+    blockid = block_of_label[label_of_point]
+    # disjoint: each block holds the points of at most one target
+    pairs = np.unique(blockid * ntargets + position)
+    disjoint = bool(np.all(np.bincount(pairs // ntargets, minlength=len(digests)) <= 1))
+
+    # band integrals at the surface phase nodes: contract the surfaces with the
+    # group folds (chunked to bound the memory of the gathered surfaces), so the
+    # compiled model only interpolates in phase and never reads the
+    # wavelength-node folds at evaluation time
+    M = static["M"]                                   # (2, nphase, nwave)
+    nphase, nwave = M.shape[1], M.shape[2]
+    M_edge = M[:, np.asarray(static["edge_m"])]       # (2, 4, nwave)
+    B = np.zeros((ngroups, 2, nphase, nc))
+    Be = np.zeros((ngroups, 2, 4, nc))
+    B0 = np.zeros((ngroups, 2, nphase))
+    B0e = np.zeros((ngroups, 2, 4))
+    if ngroups:
+        node = np.clip(lo[:, None] + np.arange(nnodes), 0, nwave - 1)     # (ngroups, nnodes)
+        node0 = np.clip(lo0[:, None] + np.arange(nnodes0), 0, nwave - 1)
+        chunk = max(1, int(2e8 / (2 * nphase * max(nnodes, nnodes0) * 8)))
+        for start in range(0, ngroups, chunk):
+            sl = slice(start, start + chunk)
+            Mg = M[:, :, node[sl]]                    # (2, nphase, ng, nnodes)
+            B[sl] = np.matmul(Mg.transpose(2, 0, 1, 3), G[sl][:, None])
+            Mge = M_edge[:, :, node[sl]]              # (2, 4, ng, nnodes)
+            Be[sl] = np.matmul(Mge.transpose(2, 0, 1, 3), Ge[sl][:, None])
+            Mg0 = M[:, :, node0[sl]]                  # (2, nphase, ng, nnodes0)
+            B0[sl] = np.matmul(Mg0.transpose(2, 0, 1, 3), G0[sl][:, None, :, None])[..., 0]
+            Mge0 = M_edge[:, :, node0[sl]]            # (2, 4, ng, nnodes0)
+            B0e[sl] = np.matmul(Mge0.transpose(2, 0, 1, 3), Ge0[sl][:, None, :, None])[..., 0]
+
+    # scatter the group values to the points, then to the padded arrays
+    B, Be, B0, B0e = (value[group_of_point] for value in (B, Be, B0, B0e))
+    CLb, Vnrm, Vcol, Vecol, CD = (value[group_of_point] for value in (CLb, Vnrm, Vcol, Vecol, CD))
+
+    out = {key_: lightcurves[key_] for key_ in ("t", "flux", "err", "zpn", "mask")}
+    for key_, value_ in dict(z=z[position], CLb=CLb, CD=CD, blockid=blockid,
+                             bandid=label_of_point).items():
+        out[key_] = _pad1d_(value_, position, slot, ntargets, npoints)
+    for key_, value_ in dict(B=B, Be=Be, B0=B0, B0e=B0e, Vcol=Vcol, Vecol=Vecol).items():
+        out[key_] = _padnd_(value_, position, slot, ntargets, npoints)
+    out["Vnrm"] = _padnd_(Vnrm, position, slot, ntargets, npoints, fill=1.)   # padded points: unused
+    out.update(nc=nc, disjoint=disjoint, nbands=len(labels))
+    return out
+
+
+def _snap_(nnodes):
+    """Snap a node span up to a multiple of NNODES_SNAP (compiled shape)."""
+    return NNODES_SNAP * math.ceil(max(nnodes, 1) / NNODES_SNAP)
+
+
+def _pad1d_(values, position, slot, ntargets, npoints):
+    """Scatter per-point values (npts,) to a padded (ntargets, npoints) array."""
+    out = np.zeros(ntargets * npoints, dtype=np.asarray(values).dtype)
+    out[position * npoints + slot] = values
+    return out.reshape(ntargets, npoints)
+
+
+def _padnd_(values, position, slot, ntargets, npoints, fill=0.):
+    """Scatter per-point arrays (npts, ...) to padded (ntargets, npoints, ...)."""
+    out = np.full((ntargets * npoints,) + values.shape[1:], fill, dtype=np.asarray(values).dtype)
+    out[position * npoints + slot] = values
+    return out.reshape((ntargets, npoints) + values.shape[1:])
+
+
+def _kernels_(rest_wave, surface_wave):
+    """Interpolation kernels of the surfaces at the rest wavelengths.
+
+    As ``sncosmo`` (cubic convolution in node-index space, linear in the first
+    and last interval).
 
     Parameters
     ----------
     rest_wave : numpy.ndarray
-        Rest-frame wavelengths [A], shape (ntargets, nbands, nlambda).
-
+        Rest-frame wavelengths [A], shape (n, nlambda).
     surface_wave : numpy.ndarray
-        Wavelength nodes of the surfaces [A], shape (nwave,).
+        Wavelength nodes of the surfaces [A].
 
     Returns
     -------
-    idx : numpy.ndarray
-        Indices of the 4 surface nodes used at each wavelength,
-        shape (ntargets, nbands, nlambda, 4).
-
-    weights : numpy.ndarray
-        Cubic-convolution weights (see :func:`saltjax.kernel.kernel_weights`),
-        same shape as `idx`.
-
-    weights_linear : numpy.ndarray
-        Linear-interpolation weights, used for the edge phase nodes
-        (sncosmo's kernel is bilinear in the first and last phase intervals),
-        same shape as `idx`.
+    idx, weights, weights_linear : numpy.ndarray
+        Node indices and cubic / linear kernel weights, shape (n, nlambda, 4).
     """
     nwave = len(surface_wave)
-    # fractional node index; outside the grid -> weights are 0
     u = np.interp(rest_wave, surface_wave, np.arange(nwave), left=-1., right=nwave)
     idx, weights = kernel_weights(u, nwave)
-
-    # linear kernel on the 2 central nodes, 0 where the cubic kernel is 0 (outside the grid)
     frac = u - idx[..., 1]
     inside = weights.sum(-1, keepdims=True) > 0
     weights_linear = np.stack([np.zeros_like(frac), 1 - frac, frac, np.zeros_like(frac)], -1) * inside
     return idx, weights, weights_linear
 
 
-def project_surfaces(surfaces, idx, weights, integrand, lo, hi):
-    """Integrate the surfaces in each band: one matrix product per band.
+def _shifted_grids_(low, high, spacing):
+    """Integration grids of the redshifted bands (as ``sncosmo``), vectorised.
+
+    ``sncosmo.utils.integration_grid`` divides [low, high] into a number of
+    uniform bins with spacing <= `spacing` and returns the bin centers; here
+    `low` and `high` are per point (one grid each), padded to the common
+    maximum length with zero weight (`valid`).
 
     Parameters
     ----------
-    surfaces : numpy.ndarray
-        Surfaces at their phase nodes, shape (nk, nphase, nwave).
+    low, high : numpy.ndarray
+        Wavelength range of each (shifted) band [A], shape (npts,).
+    spacing : float
+        Target wavelength step [A].
 
+    Returns
+    -------
+    grid : numpy.ndarray
+        Wavelengths (bin centers), shape (npts, ngrid).
+    dwave : numpy.ndarray
+        Spacing of each grid, shape (npts,).
+    valid : numpy.ndarray
+        True within each grid, shape (npts, ngrid).
+    """
+    span = np.asarray(high, float) - np.asarray(low, float)
+    nbin = np.maximum(np.ceil(span / spacing).astype(int), 1)
+    dwave = span / nbin
+    ngrid = int(nbin.max())
+    k = np.arange(ngrid)[None, :]
+    grid = np.asarray(low, float)[:, None] + dwave[:, None] * (k + 0.5)
+    valid = k < nbin[:, None]
+    return grid, dwave, valid
+
+
+def _shifted_wave_eff_(a_rows, bandpass):
+    """Effective wavelength of each redshifted bandpass (as ``sncosmo``).
+
+    ``Bandpass.shifted(a).wave_eff`` resamples the bandpass on a grid of
+    ``SPECTRUM_BANDFLUX_SPACING`` over the shifted range, which is not exactly
+    ``a * bandpass.wave_eff``; this computes the same values without building
+    the shifted ``Bandpass`` objects.
+
+    Parameters
+    ----------
+    a_rows : numpy.ndarray
+        Scale factors 1/(1+z) of the targets, shape (nrows,).
+    bandpass : sncosmo.Bandpass
+        Observer-frame bandpass.
+
+    Returns
+    ----------
+    numpy.ndarray
+        Effective (rest-frame) wavelengths, shape (nrows,).
+    """
+    low = a_rows * bandpass.minwave()
+    high = a_rows * bandpass.maxwave()
+    span = high - low
+    nbin = np.maximum(np.ceil(span / SPECTRUM_BANDFLUX_SPACING).astype(int), 1)
+    dwave = span / nbin
+    k = np.arange(int(nbin.max()))[None, :]
+    grid = low[:, None] + dwave[:, None] * (k + 0.5)
+    valid = k < nbin[:, None]
+    weights = np.where(valid, np.interp(grid / a_rows[:, None], bandpass.wave, bandpass.trans), 0.)
+    return np.sum(grid * weights, axis=1) / np.sum(weights, axis=1)
+
+
+def _fold_(idx, weights, P, lo, nnodes):
+    """Fold the integrands onto the surface wavelength nodes, per row.
+
+    ``out[i, node - lo[i]] = sum_lambda weights[i, lambda, node] P[i, lambda]``,
+    as one sparse matrix product for the whole batch (each wavelength only
+    uses 4 nodes).
+
+    Parameters
+    ----------
     idx, weights : numpy.ndarray
-        Wavelength interpolation kernel (see :func:`get_wavelength_kernels`),
-        shape (ntargets, nbands, nlambda, 4).
-
-    integrand : numpy.ndarray
-        Band integrand of each color term (see :func:`get_band_integrand`),
-        shape (ntargets, nbands, nlambda, nc).
-
-    lo, hi : numpy.ndarray
-        First and last+1 surface wavelength nodes spanned by each band,
-        shape (nbands,).
+        Wavelength interpolation kernel, shape (nrows, nlambda, 4).
+    P : numpy.ndarray
+        Integrands, shape (nrows, nlambda, ncolor).
+    lo : numpy.ndarray
+        First surface node of each row, shape (nrows,).
+    nnodes : int
+        Node span (zero-padded).
 
     Returns
     -------
     numpy.ndarray
-        Band integrals, shape (ntargets, nbands, nk, nc, nphase).
+        Folded weights, shape (nrows, nnodes, ncolor).
     """
-    ntargets, nbands, _, ncolor = integrand.shape
-    nk, nphase, _ = surfaces.shape
-
-    node_weights = _get_node_weights_(idx, weights, integrand, lo, hi)
-    out = np.zeros((ntargets, nbands, nk, ncolor, nphase))
-    for band_ in range(nbands):
-        # (nk*nphase, nnodes) @ (nnodes, ntargets*nc)
-        integral = surfaces[:, :, lo[band_]:hi[band_]].reshape(-1, hi[band_] - lo[band_]) @ node_weights[band_]
-        out[:, band_] = integral.reshape(nk, nphase, ntargets, ncolor).transpose(2, 0, 3, 1)
-
-    return out
+    npts, nlambda, ncolor = P.shape
+    point_ = np.arange(npts)[:, None, None]
+    rows = point_ * nnodes + (idx - lo[:, None, None])
+    cols = np.broadcast_to(point_ * nlambda + np.arange(nlambda)[None, :, None], idx.shape)
+    W = sparse.csr_matrix((weights.ravel(), (rows.ravel(), cols.ravel())),
+                          shape=(npts * nnodes, npts * nlambda))
+    return (W @ P.reshape(-1, ncolor)).reshape(npts, nnodes, ncolor)
 
 
-def _get_node_weights_(idx, weights, integrand, lo, hi):
-    """Get the weights G of the surface wavelength nodes in each band.
+def _variance_columns_(wave_eff, static):
+    """LCRV / errscale values at the effective wavelength of each point.
 
-    They are such that the band integrals of band b are
-    ``M[..., lo[b]:hi[b]] @ G[b]``::
-
-        G[b][node, target, term] = sum_lambda W[lambda, node] P[target, b, lambda, term]
-
-    with W the interpolation kernel and P the integrand. W is built as a
-    sparse matrix since each wavelength only uses 4 nodes.
+    The surfaces are interpolated in wavelength (cubic kernel, and linear for
+    the edge phase nodes) at ``wave_eff``, at all their phase nodes: the fit
+    then interpolates them in phase (see :func:`saltjax.fitter.make_pointwise_model`).
 
     Parameters
     ----------
-    idx, weights : numpy.ndarray
-        Wavelength interpolation kernel (see :func:`get_wavelength_kernels`),
-        shape (ntargets, nbands, nlambda, 4).
-
-    integrand : numpy.ndarray
-        Band integrand P, shape (ntargets, nbands, nlambda, nc).
-
-    lo, hi : numpy.ndarray
-        First and last+1 surface wavelength nodes spanned by each band,
-        shape (nbands,).
+    wave_eff : numpy.ndarray
+        Effective (rest-frame) wavelength of each point [A], shape (npts,).
+    static : dict
+        Output of :func:`saltjax.fitter.get_static_model`.
 
     Returns
     -------
-    list of scipy.sparse.csr_matrix
-        One matrix per band, shape (hi[b] - lo[b], ntargets * nc).
+    Vcol : numpy.ndarray
+        Values at all phase nodes, shape (npts, 4, nphase_var).
+    Vecol : numpy.ndarray
+        Values at the 4 edge phase nodes (linear kernel), shape (npts, 4, 4).
     """
-    ntargets, nbands, nlambda, ncolor = integrand.shape
-    nnodes = hi - lo                                         # (nbands,) nodes per band
-    offset = np.r_[0, np.cumsum(nnodes)[:-1]]                # first row of each band
+    cols, edges = [], []
+    for values_, wave_ in zip(static["V"], static["V_wave"]):
+        nwave = len(wave_)
+        u = np.interp(wave_eff, wave_, np.arange(nwave), left=-1., right=nwave)
+        idx, weights = kernel_weights(u, nwave)
+        frac = u - idx[:, 1]
+        inside = weights.sum(-1, keepdims=True) > 0
+        weights_linear = np.stack([np.zeros_like(frac), 1 - frac, frac, np.zeros_like(frac)], -1) * inside
 
-    # sparse W: rows (band, node, target), columns (target, band, lambda)
-    target_ = np.arange(ntargets)[:, None, None, None]
-    band_ = np.arange(nbands)[None, :, None, None]
-    rows = (offset[band_] + idx - lo[band_]) * ntargets + target_
-    cols = np.broadcast_to(np.arange(ntargets * nbands * nlambda).reshape(ntargets, nbands, nlambda, 1),
-                           idx.shape)
-    W = sparse.csr_matrix((weights.ravel(), (rows.ravel(), cols.ravel())),
-                          shape=(nnodes.sum() * ntargets, ntargets * nbands * nlambda))
+        cols.append(np.einsum("pnw,nw->pn", values_[:, idx], weights))           # (nphase_var, npts)
+        edges.append(np.einsum("enw,nw->ne", values_[static["edge_v"]][:, idx], weights_linear))
 
-    G = W @ integrand.reshape(ntargets * nbands * nlambda, ncolor)  # (sum(nnodes)*ntargets, nc)
-    # split per band: (nnodes[b], ntargets * nc)
-    return [G[offset_ * ntargets:(offset_ + nnodes_) * ntargets].reshape(nnodes_, ntargets * ncolor)
-            for offset_, nnodes_ in zip(offset, nnodes)]
+    Vcol = np.stack(cols, axis=0).transpose(2, 0, 1)     # (npts, 4, nphase_var)
+    Vecol = np.stack(edges, axis=0).transpose(1, 0, 2)   # (npts, 4, 4)
+    return Vcol, Vecol
 
 
 # ================== #
@@ -373,114 +564,6 @@ def _get_node_weights_(idx, weights, integrand, lo, hi):
 #   Lightcurves      #
 #                    #
 # ================== #
-def pack_lightcurves(data, targets, tables, indexes=None, phase_range=(-10, 40),
-                     effects=None, effect_names=None, effect_frames=None,
-                     mwebv_key="mwebv", mw_r_v=3.1, time_key=None, pad_to=16):
-    """Pack the lightcurves and the per-target tables into padded arrays.
-
-    This:
-
-    1. gets the effects of each target and their band integrals
-       (:func:`band_integrals`),
-    2. drops the points whose band is not covered by the model (with a
-       warning, as ``sncosmo.fit_lc``) and those outside `phase_range`,
-    3. places the points of each target in a row of padded arrays,
-    4. interpolates the redshift tables (model covariance) at each target
-       redshift.
-
-    Parameters
-    ----------
-    data : pandas.DataFrame
-        Lightcurves, with a (target, observation) multi-index and columns
-        time (see `time_key`), 'band', 'flux', 'fluxerr', 'zp' and optionally
-        'zpsys'.
-
-    targets : pandas.DataFrame
-        Targets, indexed as the first level of `data`, with a 'z' column, a
-        't0' column if `phase_range` is given, and the parameters of the
-        effects (see :func:`saltjax.effects.get_effects`).
-
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
-
-    indexes : list or None, optional
-        Targets to pack. If None, all those of `targets`. The default is None.
-
-    phase_range : list or None, optional
-        Rest-frame phase range (relative to the targets' t0) of the data used.
-        If None, all points are used. The default is (-10, 40).
-
-    effects, effect_names, effect_frames : list or None, optional
-        Propagation effects (e.g. dust), their names and frames ('obs' or
-        'rest'), as in ``sncosmo.Model``; see
-        :func:`saltjax.effects.get_effects`. The default is None (Milky Way
-        dust from `mwebv_key` and `mw_r_v`).
-
-    mwebv_key : str or None, optional
-        Only if `effects` is None: column of `targets` with the Milky Way
-        E(B-V) (CCM89 dust in the observer frame). If None or absent, no
-        effect. The default is 'mwebv'.
-
-    mw_r_v : float, optional
-        Only if `effects` is None: R_V of the Milky Way dust. The default is 3.1.
-
-    time_key : str or None, optional
-        Time column of the lightcurves. If None, the first of 'time', 'mjd' or
-        'jd' found. The default is None.
-
-    pad_to : int, optional
-        The number of points per lightcurve is padded to a multiple of
-        `pad_to`. The default is 16.
-
-    Returns
-    -------
-    dict
-        Arrays used by the fit (one row per target, see `FIT_KEYS`): the
-        lightcurves (`LC_KEYS`, shape (ntargets, npoints), padded points have
-        ``mask=0``), the band integrals ('K', 'Ke', 'CLb'), the redshift
-        tables ('F', 'Fe', 'V', 'Ve', 'CD') and 'z'; plus 'effects': the
-        parameters of the effects (DataFrame with columns ``{name}{param}``)
-        and 'index': the packed targets.
-
-    Raises
-    ------
-    NotImplementedError
-        If a magnitude system other than 'ab' is used.
-
-    Warns
-    -----
-    UserWarning
-        If points are dropped because their band is out of the model
-        wavelength range.
-    """
-    indexes = list(targets.index if indexes is None else indexes)
-    truth = targets.loc[indexes]
-    z = truth["z"].to_numpy(float)
-
-    # Model: effects and band integrals of each target
-    effects = get_effects(truth, effects, effect_names, effect_frames,
-                          mwebv_key=mwebv_key, mw_r_v=mw_r_v)
-    K, Ke, CLb = band_integrals(tables, z, effects)
-
-    # Data: points used by the fit
-    data = data.loc[indexes]
-    time_key = get_time_key(data, time_key)
-    check_magsys(data)
-    position = get_target_position(data, indexes)          # row of each point
-    data, position = select_covered_points(data, position, tables, z, effects)
-    if phase_range is not None:
-        t0 = truth["t0"].to_numpy(float)
-        data, position = select_phase_range(data, position, t0, z, phase_range, time_key)
-
-    # Packing
-    lightcurves = get_lightcurve_arrays(data, position, len(indexes), tables["bands"],
-                                           time_key=time_key, pad_to=pad_to)
-    redshift_tables = get_redshift_tables(tables, z)
-    return lightcurves | redshift_tables | dict(K=K, Ke=Ke, CLb=CLb, z=z,
-                                                effects=parameter_table(effects, index=truth.index),
-                                                index=np.asarray(indexes))
-
-
 def get_time_key(data, time_key=None):
     """Get the time column of the lightcurves.
 
@@ -567,7 +650,8 @@ def select_covered_points(data, position, tables, z, effects):
         (npoints,) row of the target of each point.
 
     tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
+        Band info: 'bands', 'band_range' and 'wave_range' (as in
+        :func:`saltjax.timeseries.get_timeseries_tables`).
 
     z : numpy.ndarray
         (ntargets,) redshifts.
@@ -726,29 +810,3 @@ def get_lightcurve_arrays(data, position, ntargets, bands, time_key=None, pad_to
     out["err"][out["mask"] == 0] = 1.          # padded points: avoid divisions by 0
     out["band"] = out["band"].astype(int)
     return out
-
-
-def get_redshift_tables(tables, z):
-    """Interpolate the redshift tables at the target redshifts.
-
-    The tables of the model covariance (``F``, ``Fe``, ``V``, ``Ve``, ``CD``)
-    are tabulated on ``tables["zgrid"]`` and interpolated with the same
-    kernel as the surfaces (see :func:`saltjax.kernel.kernel_weights`).
-
-    Parameters
-    ----------
-    tables : dict
-        Output of :func:`saltjax.tables.build_tables`.
-
-    z : numpy.ndarray
-        (ntargets,) redshifts.
-
-    Returns
-    -------
-    dict
-        Interpolated tables, one row per target.
-    """
-    zgrid = tables["zgrid"]
-    idx, weights = kernel_weights((z - zgrid[0]) / (zgrid[1] - zgrid[0]), len(zgrid))  # (ntargets, 4)
-    return {key_: np.einsum("sj,sj...->s...", weights, tables[key_][idx])
-            for key_ in _REDSHIFT_TABLES}

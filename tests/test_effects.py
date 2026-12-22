@@ -1,15 +1,8 @@
 import numpy as np
-import pandas
-import jax.numpy as jnp
 import pytest
 import sncosmo
 
 import saltjax
-from saltjax.tables import build_tables
-from saltjax.data import pack_lightcurves
-from saltjax.model import get_model_functions
-from saltjax.fitter import enable_x64
-from saltjax.data import LC_KEYS, FIT_KEYS
 from saltjax.effects import get_effects, transmission
 
 PARAMS = ["t0", "x0", "x1", "c"]
@@ -119,32 +112,6 @@ def test_transmission_matches_sncosmo(dusty, case):
 # ------------------------------------------------------------------ #
 #  Model and fit                                                     #
 # ------------------------------------------------------------------ #
-@pytest.mark.parametrize("source", ["salt2", "salt3"])
-@pytest.mark.parametrize("case", CASES)
-def test_model_with_effects_matches_sncosmo(dusty, case, source):
-    data, targets = dusty
-    effects, names, frames = CASES[case]
-    tab = build_tables(sorted(data["band"].unique()), targets["z"].min(), targets["z"].max(),
-                       source=source)
-    with enable_x64(True):
-        arr = pack_lightcurves(data, targets, tab, phase_range=None, effects=effects,
-                               effect_names=names, effect_frames=frames)
-        flux, _, mcov = get_model_functions(tab)
-        for i, (_, row) in enumerate(targets.iloc[:6].iterrows()):
-            n = int(arr["mask"][i].sum())
-            d = {k: jnp.asarray(arr[k][i][:n] if k in LC_KEYS else arr[k][i]) for k in FIT_KEYS}
-            row = row.copy()
-            row[PARAMS] = [row["t0"] + 1.3, 2e-3, 0.7, 0.08]
-            bands = np.array(tab["bands"])[np.asarray(d["band"])]
-            ref_flux, ref_cov = _sncosmo_model(row, effects, names, frames, source).bandfluxcov(
-                bands, np.asarray(d["t"]), zp=25., zpsys="ab")
-            theta = jnp.asarray(row[PARAMS].to_numpy(float))
-            np.testing.assert_allclose(np.asarray(flux(theta, d)), ref_flux,
-                                       rtol=1e-10, atol=1e-12 * np.abs(ref_flux).max())
-            np.testing.assert_allclose(np.asarray(mcov(theta, d)), ref_cov,
-                                       rtol=1e-3, atol=1e-6 * np.abs(ref_cov).max())
-
-
 @pytest.mark.parametrize("modelcov", [False, True])
 def test_fit_with_host_dust_matches_sncosmo(dusty, modelcov):
     pytest.importorskip("iminuit")
