@@ -171,11 +171,13 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     no table): the band integration grids (the flux grid of each bandpass,
     scaled by the redshift of the target; the shifted grid of the model
     variance, as ``sncosmo``), the transmission of the effects, the color-law
-    terms, and the band integrals of the surfaces at their phase nodes (the
-    integrands are folded onto the surface wavelength nodes, then contracted
-    with the surfaces, once per (target, band) group -- points of a group
-    share their grids). The results depend only on the points, the surfaces
-    and the effects -- never on the number of bands or on the size of the survey.
+    terms, and the band integrals of the surfaces at their phase nodes. Every
+    model quantity is constant within a (target, band) group -- points of a
+    group share their redshift, bandpass and effects -- so it is computed once
+    per group (the integrands are folded onto the surface wavelength nodes,
+    then contracted with the surfaces) and scattered to the points. The
+    results depend only on the points, the surfaces and the effects -- never
+    on the number of bands or on the size of the survey.
 
     Parameters
     ----------
@@ -243,26 +245,35 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     wgt_pad = pad_([grid_["wgt"] for grid_ in grids], mode="constant")
     base_pad = pad_([grid_["base"] for grid_ in grids], mode="constant")
 
+    # (target, band) groups: every model quantity is constant within a group
+    # (same redshift, bandpass and effects), so it is computed once per group
+    # and scattered to the points of the group afterwards
+    key = position * len(labels) + label_of_point
+    _, rep, group_of_point = np.unique(key, return_index=True, return_inverse=True)
+    ngroups = len(rep)
+    group_position = position[rep]                            # (ngroups,)
+    group_label = label_of_point[rep]                         # (ngroups,)
+
     # rest wavelengths of the flux integrals, and the effects transmission
-    a_point = a[position]                                     # (npts,)
-    rest_wave = a_point[:, None] * wave_pad[label_of_point]   # (npts, ngrid_max)
+    a_group = a[group_position]                               # (ngroups,)
+    rest_wave = a_group[:, None] * wave_pad[group_label]      # (ngroups, ngrid_max)
     trans = np.zeros(rest_wave.shape)
     for ilabel, grid_ in enumerate(grids):
-        pts = np.flatnonzero(label_of_point == ilabel)
-        if len(pts) == 0:
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
             continue
-        rows = np.unique(position[pts])
+        rows = np.unique(group_position[gs])
         eff_ = [effect_ | dict(params={name_: values_[rows] for name_, values_ in effect_["params"].items()})
                 for effect_ in effects]
-        trans_l = np.zeros((len(pts), ngrid_max))
+        trans_l = np.zeros((len(gs), ngrid_max))
         trans_l[:, :len(grid_["wave"])] = transmission(eff_, grid_["wave"], a[rows])[
-            np.searchsorted(rows, position[pts])]
-        trans[pts] = trans_l
+            np.searchsorted(rows, group_position[gs])]
+        trans[gs] = trans_l
 
     # color law: band mean and deviation from it
     colorlaw = static["source"]._colorlaw(rest_wave.ravel()).reshape(rest_wave.shape)
-    wgt_point = wgt_pad[label_of_point]
-    CLb = (colorlaw * wgt_point).sum(-1) / wgt_point.sum(-1)
+    wgt_group = wgt_pad[group_label]
+    CLb = (colorlaw * wgt_group).sum(-1) / wgt_group.sum(-1)
     colorlaw_dev = LN10_04 * (colorlaw - CLb[:, None])
 
     # number of color terms: exact up to c_max for these points
@@ -270,7 +281,7 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
 
     # flux integrand and its color powers
     P = np.zeros(rest_wave.shape + (nc,))
-    P[..., 0] = a_point[:, None] * base_pad[label_of_point] * trans
+    P[..., 0] = a_group[:, None] * base_pad[group_label] * trans
     for n in range(1, nc):
         P[..., n] = P[..., n - 1] * colorlaw_dev / n
 
@@ -282,19 +293,19 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     Ge = _fold_(idx, weights_linear, P, lo, nnodes)
 
     # model variance: M0 / M1 integrals on the shifted grids (as sncosmo)
-    bp_min = np.array([grid_["bp"].minwave() for grid_ in grids])[label_of_point]
-    bp_max = np.array([grid_["bp"].maxwave() for grid_ in grids])[label_of_point]
-    grid_v, dwave_v, valid_v = _shifted_grids_(a_point * bp_min, a_point * bp_max, static["spacing"])
+    bp_min = np.array([grid_["bp"].minwave() for grid_ in grids])[group_label]
+    bp_max = np.array([grid_["bp"].maxwave() for grid_ in grids])[group_label]
+    grid_v, dwave_v, valid_v = _shifted_grids_(a_group * bp_min, a_group * bp_max, static["spacing"])
     P0 = np.zeros(grid_v.shape)
-    S0 = np.zeros(npts)                                       # sum of the transmission weights
+    S0 = np.zeros(ngroups)                                    # sum of the transmission weights
     for ilabel, grid_ in enumerate(grids):
-        pts = np.flatnonzero(label_of_point == ilabel)
-        if len(pts) == 0:
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
             continue
-        obs_wave = grid_v[pts] / a_point[pts][:, None]        # observer-frame wavelengths
+        obs_wave = grid_v[gs] / a_group[gs][:, None]          # observer-frame wavelengths
         trans_v = np.interp(obs_wave.ravel(), grid_["bp"].wave, grid_["bp"].trans).reshape(obs_wave.shape)
-        P0[pts] = np.where(valid_v[pts], trans_v * grid_v[pts] * dwave_v[pts][:, None] / HC_ERG_AA, 0.)
-        S0[pts] = np.where(valid_v[pts], trans_v * grid_v[pts], 0.).sum(-1)
+        P0[gs] = np.where(valid_v[gs], trans_v * grid_v[gs] * dwave_v[gs][:, None] / HC_ERG_AA, 0.)
+        S0[gs] = np.where(valid_v[gs], trans_v * grid_v[gs], 0.).sum(-1)
     idx0, weights0, weights0_linear = _kernels_(grid_v, static["M_wave"])
     lo0 = idx0.min((-2, -1))
     nnodes0 = _snap_(int((idx0.max((-2, -1)) + 1 - lo0).max()))
@@ -308,13 +319,13 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
 
     # LCRV / errscale at the effective (rest-frame) wavelength of each shifted
     # bandpass (as sncosmo), and color dispersion
-    wave_eff = np.zeros(npts)
+    wave_eff = np.zeros(ngroups)
     for ilabel, grid_ in enumerate(grids):
-        pts = np.flatnonzero(label_of_point == ilabel)
-        if len(pts) == 0:
+        gs = np.flatnonzero(group_label == ilabel)
+        if len(gs) == 0:
             continue
-        rows = np.unique(position[pts])
-        wave_eff[pts] = _shifted_wave_eff_(a[rows], grid_["bp"])[np.searchsorted(rows, position[pts])]
+        rows = np.unique(group_position[gs])
+        wave_eff[gs] = _shifted_wave_eff_(a[rows], grid_["bp"])[np.searchsorted(rows, group_position[gs])]
     Vcol, Vecol = _variance_columns_(wave_eff, static)
     CD = static["source"]._colordisp(wave_eff)
 
@@ -327,34 +338,35 @@ def build_point_data(points, position, z, labels, bandpasses, static, effects,
     disjoint = bool(np.all(np.bincount(pairs // ntargets, minlength=len(digests)) <= 1))
 
     # band integrals at the surface phase nodes: contract the surfaces with the
-    # folds once per (target, band) group (points of a group share their grids,
-    # hence their fold), so the compiled model only interpolates in phase and
-    # never reads the wavelength-node folds at evaluation time
+    # group folds (chunked to bound the memory of the gathered surfaces), so the
+    # compiled model only interpolates in phase and never reads the
+    # wavelength-node folds at evaluation time
     M = static["M"]                                   # (2, nphase, nwave)
     nphase, nwave = M.shape[1], M.shape[2]
     M_edge = M[:, np.asarray(static["edge_m"])]       # (2, 4, nwave)
-    B = np.zeros((npts, 2, nphase, nc))
-    Be = np.zeros((npts, 2, 4, nc))
-    B0 = np.zeros((npts, 2, nphase))
-    B0e = np.zeros((npts, 2, 4))
-    if npts:
-        node = np.clip(lo[:, None] + np.arange(nnodes), 0, nwave - 1)     # (npts, nnodes)
+    B = np.zeros((ngroups, 2, nphase, nc))
+    Be = np.zeros((ngroups, 2, 4, nc))
+    B0 = np.zeros((ngroups, 2, nphase))
+    B0e = np.zeros((ngroups, 2, 4))
+    if ngroups:
+        node = np.clip(lo[:, None] + np.arange(nnodes), 0, nwave - 1)     # (ngroups, nnodes)
         node0 = np.clip(lo0[:, None] + np.arange(nnodes0), 0, nwave - 1)
-        _, group_of_point = np.unique(position * len(labels) + label_of_point,
-                                      return_inverse=True)
-        for group in range(group_of_point.max() + 1):
-            pts = np.flatnonzero(group_of_point == group)
-            i0 = pts[0]                               # representative of the group
-            Mg = M[:, :, node[i0]]                    # (2, nphase, nnodes)
-            B[pts] = np.matmul(Mg, G[i0][None])       # (2, nphase, nc)
-            Mge = M_edge[:, :, node[i0]]              # (2, 4, nnodes)
-            Be[pts] = np.matmul(Mge, Ge[i0][None])    # (2, 4, nc)
-            Mg0 = M[:, :, node0[i0]]                  # (2, nphase, nnodes0)
-            B0[pts] = np.matmul(Mg0, G0[i0][None, :, None])[:, :, 0]    # (2, nphase)
-            Mge0 = M_edge[:, :, node0[i0]]            # (2, 4, nnodes0)
-            B0e[pts] = np.matmul(Mge0, Ge0[i0][None, :, None])[:, :, 0]  # (2, 4)
+        chunk = max(1, int(2e8 / (2 * nphase * max(nnodes, nnodes0) * 8)))
+        for start in range(0, ngroups, chunk):
+            sl = slice(start, start + chunk)
+            Mg = M[:, :, node[sl]]                    # (2, nphase, ng, nnodes)
+            B[sl] = np.matmul(Mg.transpose(2, 0, 1, 3), G[sl][:, None])
+            Mge = M_edge[:, :, node[sl]]              # (2, 4, ng, nnodes)
+            Be[sl] = np.matmul(Mge.transpose(2, 0, 1, 3), Ge[sl][:, None])
+            Mg0 = M[:, :, node0[sl]]                  # (2, nphase, ng, nnodes0)
+            B0[sl] = np.matmul(Mg0.transpose(2, 0, 1, 3), G0[sl][:, None, :, None])[..., 0]
+            Mge0 = M_edge[:, :, node0[sl]]            # (2, 4, ng, nnodes0)
+            B0e[sl] = np.matmul(Mge0.transpose(2, 0, 1, 3), Ge0[sl][:, None, :, None])[..., 0]
 
-    # scatter to the padded (ntargets, npoints, ...) arrays
+    # scatter the group values to the points, then to the padded arrays
+    B, Be, B0, B0e = (value[group_of_point] for value in (B, Be, B0, B0e))
+    CLb, Vnrm, Vcol, Vecol, CD = (value[group_of_point] for value in (CLb, Vnrm, Vcol, Vecol, CD))
+
     out = {key_: lightcurves[key_] for key_ in ("t", "flux", "err", "zpn", "mask")}
     for key_, value_ in dict(z=z[position], CLb=CLb, CD=CD, blockid=blockid,
                              bandid=label_of_point).items():
