@@ -92,5 +92,3 @@ def test_get_lightcurve_arrays(simulation, band_info):
     assert arrays["flux"].shape[0] == len(targets) and arrays["flux"].shape[1] % 16 == 0
     assert arrays["mask"].sum() == len(data)
     assert np.all(arrays["err"] > 0), "padded points must have err > 0"
-
-

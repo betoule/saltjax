@@ -810,5 +810,3 @@ def get_lightcurve_arrays(data, position, ntargets, bands, time_key=None, pad_to
     out["err"][out["mask"] == 0] = 1.          # padded points: avoid divisions by 0
     out["band"] = out["band"].astype(int)
     return out
-
-

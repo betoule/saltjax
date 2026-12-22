@@ -965,4 +965,3 @@ def fit_pointwise_batch(theta0, packed, smodel, nc, disjoint, nblocks,
     return jax.vmap(lambda theta_, pt_: fit_one_pointwise(theta_, pt_, model, disjoint, nblocks,
                                                           modelcov, 20, 10, nrefit, 0.1, loss, f_scale,
                                                           free, uncertainties=uncertainties))(theta0, packed)
-
